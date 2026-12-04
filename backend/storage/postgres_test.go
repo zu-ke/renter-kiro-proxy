@@ -56,7 +56,7 @@ func TestPostgresUsageSink(t *testing.T) {
 	db := openTestPG(t)
 	defer db.Close()
 
-	sink := NewPGUsageSink(db, 1)
+	sink := NewPGUsageSink(db, 1, 1)
 	id := fmt.Sprintf("log-%d", time.Now().UnixNano())
 	row := fmt.Sprintf(`{"id":%q,"time":%q,"protocol":"anthropic","success":true,"stream":true,"total_tokens":12}`,
 		id, time.Now().UTC().Format(time.RFC3339Nano))

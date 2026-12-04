@@ -157,9 +157,15 @@ const (
 	usageQueueSize     = 65536
 )
 
-func NewPGUsageSink(db *Postgres, retentionDays int) *PGUsageSink {
+// NewPGUsageSink 创建日志写入器。
+// retentionDays 控制整条日志的保留时间，bodyRetentionHours 控制请求/响应体的保留时间；
+// 正文通常是日志体积的主要来源，单独缩短可以显著降低高 RPM 下的磁盘增长。
+func NewPGUsageSink(db *Postgres, retentionDays, bodyRetentionHours int) *PGUsageSink {
 	if retentionDays <= 0 {
-		retentionDays = 30
+		retentionDays = 7
+	}
+	if bodyRetentionHours <= 0 {
+		bodyRetentionHours = 24
 	}
 	s := &PGUsageSink{
 		db:   db,
@@ -169,7 +175,7 @@ func NewPGUsageSink(db *Postgres, retentionDays int) *PGUsageSink {
 	s.wg.Add(1)
 	go s.run()
 	s.wg.Add(1)
-	go s.cleanupLoop(time.Duration(retentionDays) * 24 * time.Hour)
+	go s.cleanupLoop(time.Duration(retentionDays)*24*time.Hour, time.Duration(bodyRetentionHours)*time.Hour)
 	return s
 }
 
@@ -285,18 +291,28 @@ func (s *PGUsageSink) insert(batch []usageRow) {
 	}
 }
 
-func (s *PGUsageSink) cleanupLoop(retention time.Duration) {
+func (s *PGUsageSink) cleanupLoop(retention, bodyRetention time.Duration) {
 	defer s.wg.Done()
 	cleanup := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
+
+		// 先清掉过期请求/响应体，只保留调用元数据。
+		bodyCutoff := time.Now().Add(-bodyRetention)
+		if _, err := s.db.pool.Exec(ctx, `
+			UPDATE kiro_usage_logs
+			SET data = data - 'request_body' - 'response_body'
+			WHERE time < $1 AND (data ? 'request_body' OR data ? 'response_body')`, bodyCutoff); err != nil {
+			log.Printf(`{"level":"warn","msg":"usage body cleanup failed","error":%q}`, err.Error())
+		}
+
 		cutoff := time.Now().Add(-retention)
 		if _, err := s.db.pool.Exec(ctx, `DELETE FROM kiro_usage_logs WHERE time < $1`, cutoff); err != nil {
 			log.Printf(`{"level":"warn","msg":"usage log cleanup failed","error":%q}`, err.Error())
 		}
 	}
 	cleanup()
-	ticker := time.NewTicker(6 * time.Hour)
+	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 	for {
 		select {

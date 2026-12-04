@@ -195,7 +195,7 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 - 启动时自动建表（`CREATE TABLE IF NOT EXISTS`），无需手动执行 SQL
 - 首次从文件后端切换到 PostgreSQL 时，会自动把已有 JSON 文件导入数据库（已存在的 key 不覆盖）
 - 账号运行状态每 5 秒脏检查刷盘，进程退出时强制 flush；使用日志批量插入（500 条/批或 400ms）
-- 使用日志默认保留 `USAGE_RETENTION_DAYS=30` 天，每小时检查清理
+- 使用日志默认保留 `USAGE_RETENTION_DAYS=7` 天；请求/响应体默认只保留 `USAGE_BODY_RETENTION_HOURS=24` 小时，之后清空正文但保留调用元数据，避免高 RPM 下磁盘无限增长
 - 备份：PostgreSQL 用 `pg_dump`；文件后端备份整个 `data/` 目录
 
 `docker-compose.yml` 已内置 `postgres:17-alpine` 服务（数据在 `./pgdata`，不对外暴露端口）。生产环境请修改 `.env` 中的 `POSTGRES_PASSWORD`：
@@ -217,7 +217,8 @@ POSTGRES_PASSWORD=换成强密码
 | `APIKEYS_FILE` | `/app/data/apikeys.json` | 下游 API 密钥文件 |
 | `DATABASE_URL` | — | PostgreSQL DSN；设置后所有数据写入 PG，留空使用文件 |
 | `DB_MAX_CONNS` | `20` | PostgreSQL 连接池上限 |
-| `USAGE_RETENTION_DAYS` | `30` | PG 中使用日志保留天数 |
+| `USAGE_RETENTION_DAYS` | `7` | PG 中使用日志保留天数 |
+| `USAGE_BODY_RETENTION_HOURS` | `24` | 请求/响应体保留小时数（之后只留元数据） |
 | `LOG_FILE` | `/app/data/usage.jsonl` | 文件后端的 JSONL 日志路径 |
 | `LOG_MAX_MB` | `256` | JSONL 日志轮转阈值（MB） |
 | `EVENTS_FILE` | `/app/data/events.json` | 文件后端的事件文件 |

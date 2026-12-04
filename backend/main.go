@@ -58,7 +58,7 @@ func main() {
 	srv := api.NewServerWithKV(cfg, p, kv)
 
 	if pg != nil {
-		sink := storage.NewPGUsageSink(pg, cfg.UsageRetentionDays)
+		sink := storage.NewPGUsageSink(pg, cfg.UsageRetentionDays, cfg.UsageBodyRetentionHours)
 		if err := srv.EnableLogSink(sink); err != nil {
 			log.Printf(`{"level":"warn","msg":"failed to load usage logs from postgres","error":%q}`, err.Error())
 		}
