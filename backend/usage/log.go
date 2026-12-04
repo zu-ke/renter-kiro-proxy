@@ -55,6 +55,10 @@ type Entry struct {
 	Success     bool      `json:"success"`
 	HTTPStatus  int       `json:"http_status"`
 
+	Structured      bool   `json:"structured,omitempty"`
+	StructuredValid bool   `json:"structured_valid,omitempty"`
+	StructuredError string `json:"structured_error,omitempty"`
+
 	InputTokens      int     `json:"input_tokens"`
 	OutputTokens     int     `json:"output_tokens"`
 	CacheReadTokens  int     `json:"cache_read_tokens"`

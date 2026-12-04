@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"renter-kiro-proxy/kiro"
+	"renter-kiro-proxy/structured"
 	"renter-kiro-proxy/usage"
 )
 
@@ -158,6 +159,7 @@ func (s *Server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, mo
 		return
 	}
 
+	spec := structured.FromGemini(&req)
 	conv, err := kiro.GeminiToAnthropic(&req)
 	if err != nil {
 		status = http.StatusBadRequest
@@ -166,6 +168,16 @@ func (s *Server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, mo
 		return
 	}
 	conv.Model = model
+	if spec != nil {
+		entry.Structured = true
+		if err := spec.Apply(conv); err != nil {
+			status = http.StatusBadRequest
+			errMsg = err.Error()
+			entry.StructuredError = errMsg
+			writeGeminiError(w, status, errMsg)
+			return
+		}
+	}
 
 	resp, err := s.prepareAndSend(r.Context(), conv, entry)
 	if err != nil {
@@ -181,6 +193,24 @@ func (s *Server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, mo
 		return
 	}
 	defer resp.Body.Close()
+
+	if spec != nil {
+		out, serr := collectStructured(resp.Body, spec, entry)
+		if serr != nil {
+			status = http.StatusUnprocessableEntity
+			errMsg = serr.Error()
+			entry.StructuredError = errMsg
+			writeGeminiError(w, status, errMsg)
+			return
+		}
+		entry.StructuredValid = true
+		if stream {
+			structuredGeminiStream(w, out, model, entry)
+		} else {
+			structuredGeminiNonStream(w, out, model, entry)
+		}
+		return
+	}
 
 	if stream {
 		geminiStreamResponse(w, resp.Body, model, entry)

@@ -20,6 +20,7 @@ type OpenAIChatRequest struct {
 	StreamOptions       *OpenAIStreamOption `json:"stream_options,omitempty"`
 	Tools               []OpenAITool        `json:"tools,omitempty"`
 	ToolChoice          json.RawMessage     `json:"tool_choice,omitempty"`
+	ResponseFormat      json.RawMessage     `json:"response_format,omitempty"`
 }
 
 type OpenAIStreamOption struct {

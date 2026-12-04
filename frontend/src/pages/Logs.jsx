@@ -434,7 +434,19 @@ export function Logs({ apiKey }) {
                         <div className="log-kv"><b>{e.stream ? '总耗时' : '非流耗时'}</b><span>{fmtMs((detail || e).total_ms)}</span></div>
                         <div className="log-kv"><b>输出速度</b><span>{(detail || e).speed_tps ? `${(detail || e).speed_tps.toFixed(2)} t/s` : '—'}</span></div>
                         <div className="log-kv"><b>Credits</b><span>{(detail || e).credits ? (detail || e).credits.toFixed(6) : '—'}</span></div>
+                        {(detail || e).structured ? (
+                          <div className="log-kv">
+                            <b>结构化输出</b>
+                            <span>{(detail || e).structured_error ? '校验失败' : ((detail || e).structured_valid ? '校验通过' : '工具调用分支')}</span>
+                          </div>
+                        ) : null}
                       </div>
+
+                      {(detail || e).structured_error ? (
+                        <p style={{ margin: '0 0 10px', color: 'var(--signal-danger)', wordBreak: 'break-word' }}>
+                          结构化校验：{(detail || e).structured_error}
+                        </p>
+                      ) : null}
 
                       {(detail || e).attempts?.length ? (
                         <div style={{ marginBottom: 10 }}>

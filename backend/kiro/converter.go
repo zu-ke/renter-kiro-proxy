@@ -18,10 +18,19 @@ type AnthropicRequest struct {
 	ToolChoice   json.RawMessage        `json:"tool_choice,omitempty"`
 	Thinking     json.RawMessage        `json:"thinking,omitempty"`
 	OutputConfig *AnthropicOutputConfig `json:"output_config,omitempty"`
+	OutputFormat *AnthropicOutputFormat `json:"output_format,omitempty"`
 }
 
 type AnthropicOutputConfig struct {
-	Effort string `json:"effort,omitempty"`
+	Effort string                 `json:"effort,omitempty"`
+	Format *AnthropicOutputFormat `json:"format,omitempty"`
+}
+
+// AnthropicOutputFormat 描述结构化输出要求（Anthropic structured outputs）。
+type AnthropicOutputFormat struct {
+	Type   string          `json:"type"`
+	Name   string          `json:"name,omitempty"`
+	Schema json.RawMessage `json:"schema,omitempty"`
 }
 
 // AnthropicMessage 的 Content 支持字符串或以文本/工具块组成的数组。

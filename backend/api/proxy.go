@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"renter-kiro-proxy/kiro"
+	"renter-kiro-proxy/structured"
 	"renter-kiro-proxy/usage"
 )
 
@@ -66,6 +67,18 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	entry.Model = req.Model
 	entry.Stream = req.Stream
 
+	spec := structured.FromAnthropic(&req)
+	if spec != nil {
+		entry.Structured = true
+		if err := spec.Apply(&req); err != nil {
+			status = http.StatusBadRequest
+			errMsg = err.Error()
+			entry.StructuredError = errMsg
+			writeAnthropicError(w, status, errMsg)
+			return
+		}
+	}
+
 	resp, err := s.prepareAndSend(r.Context(), &req, entry)
 	if err != nil {
 		if se, ok := err.(*statusError); ok {
@@ -80,6 +93,24 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+
+	if spec != nil {
+		out, serr := collectStructured(resp.Body, spec, entry)
+		if serr != nil {
+			status = http.StatusUnprocessableEntity
+			errMsg = serr.Error()
+			entry.StructuredError = errMsg
+			writeAnthropicError(w, status, errMsg)
+			return
+		}
+		entry.StructuredValid = true
+		if req.Stream {
+			structuredAnthropicStream(w, out, req.Model, entry)
+		} else {
+			structuredAnthropicNonStream(w, out, req.Model, entry)
+		}
+		return
+	}
 
 	if req.Stream {
 		streamResponse(w, resp.Body, req.Model, entry)

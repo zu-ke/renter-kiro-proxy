@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"renter-kiro-proxy/kiro"
+	"renter-kiro-proxy/structured"
 	"renter-kiro-proxy/usage"
 )
 
@@ -76,12 +77,23 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	entry.Model = req.Model
 	entry.Stream = req.Stream
 
+	spec := structured.FromOpenAI(&req)
 	conv, err := kiro.OpenAIToAnthropic(&req)
 	if err != nil {
 		status = http.StatusBadRequest
 		errMsg = err.Error()
 		writeOpenAIError(w, status, errMsg)
 		return
+	}
+	if spec != nil {
+		entry.Structured = true
+		if err := spec.Apply(conv); err != nil {
+			status = http.StatusBadRequest
+			errMsg = err.Error()
+			entry.StructuredError = errMsg
+			writeOpenAIError(w, status, errMsg)
+			return
+		}
 	}
 
 	resp, err := s.prepareAndSend(r.Context(), conv, entry)
@@ -99,8 +111,26 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	defer resp.Body.Close()
 
+	includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
+	if spec != nil {
+		out, serr := collectStructured(resp.Body, spec, entry)
+		if serr != nil {
+			status = http.StatusUnprocessableEntity
+			errMsg = serr.Error()
+			entry.StructuredError = errMsg
+			writeOpenAIError(w, status, errMsg)
+			return
+		}
+		entry.StructuredValid = true
+		if req.Stream {
+			structuredOpenAIStream(w, out, req.Model, includeUsage, entry)
+		} else {
+			structuredOpenAINonStream(w, out, req.Model, entry)
+		}
+		return
+	}
+
 	if req.Stream {
-		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
 		openAIStreamResponse(w, resp.Body, req.Model, includeUsage, entry)
 		return
 	}

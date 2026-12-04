@@ -128,6 +128,53 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 - OpenAI 兼容层输出 `reasoning_content`；Gemini 兼容层输出 `thought: true` 的 part
 - 工具调用场景是否产生思考由上游模型决定，代理按实际事件透传，不伪造思考内容
 
+## 结构化输出（JSON Schema）
+
+网关层支持三种协议的结构化输出，不依赖 Kiro 上游原生能力：
+
+| 协议 | 请求字段 |
+|------|----------|
+| Anthropic | `output_format`（也兼容 `output_config.format`） |
+| OpenAI | `response_format: {"type":"json_schema",...}` 或 `{"type":"json_object"}` |
+| Gemini | `generationConfig.responseMimeType` + `responseSchema` |
+
+工作方式：
+
+1. 请求侧把原始 JSON Schema 作为稳定指令追加到 system 末尾，不合成工具、不强制 `tool_choice`，避免和 thinking、业务 tools 冲突
+2. 响应侧收集完整上游输出，去掉 Markdown 代码块和前后说明，提取第一个完整 JSON 值
+3. 用**原始 schema** 本地校验（不是 Kiro 清洗后的 schema，长度、正则、数值范围等约束都会保留）
+4. 非流式校验通过后按原协议写回；流式先缓冲，校验通过后再补发标准 SSE
+5. thinking 块和签名保留；如果模型选择 tool_call，工具调用原样透传，只有文本分支做 schema 校验
+
+错误语义：
+
+- schema 本身非法：请求阶段返回 400，不会发往上游
+- 模型输出无法解析或不符合 schema：返回 422（流式因为尚未发送响应头，同样返回 422）
+- 使用日志会标记 `structured`、`structured_valid`、`structured_error`
+
+取舍：严格模式要等完整输出才能校验，因此流式请求的首字会被推迟到生成结束。这是“保证 schema 正确”和“首字实时”之间无法同时满足的部分。
+
+示例（OpenAI）：
+
+```bash
+curl http://<IP>:8181/v1/chat/completions   -H "x-api-key: <面板创建的密钥>"   -H "Content-Type: application/json"   -d '{
+    "model": "claude-sonnet-4-6",
+    "messages": [{"role": "user", "content": "介绍一下巴黎"}],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "place",
+        "schema": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}, "population": {"type": "integer"}},
+          "required": ["city", "population"],
+          "additionalProperties": false
+        }
+      }
+    }
+  }'
+```
+
 ## 使用日志与缓存
 
 **使用日志**（面板「使用日志」页）：
