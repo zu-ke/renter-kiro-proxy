@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"renter-kiro-proxy/cache"
 	"renter-kiro-proxy/kiro"
 	"renter-kiro-proxy/structured"
 	"renter-kiro-proxy/usage"
@@ -193,6 +194,7 @@ func (s *Server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, mo
 		return
 	}
 	defer resp.Body.Close()
+	cache.Apply(conv, entry.AccountID, model, entry)
 
 	if spec != nil {
 		out, serr := collectStructured(resp.Body, spec, entry)
@@ -227,24 +229,9 @@ func parseJSONObject(s string) map[string]interface{} {
 	return m
 }
 
-func geminiUsage() map[string]int {
-	return map[string]int{"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}
-}
-
-func geminiUsageWith(prompt, candidates, total int) map[string]int {
-	if total == 0 {
-		total = prompt + candidates
-	}
-	return map[string]int{
-		"promptTokenCount":     prompt,
-		"candidatesTokenCount": candidates,
-		"totalTokenCount":      total,
-	}
-}
-
 func geminiResponse(model string, parts []map[string]interface{}, finish string, u map[string]int) map[string]interface{} {
 	if u == nil {
-		u = geminiUsage()
+		u = map[string]int{"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}
 	}
 	candidate := map[string]interface{}{
 		"content": map[string]interface{}{"role": "model", "parts": parts},
@@ -278,9 +265,8 @@ func geminiNonStreamResponse(w http.ResponseWriter, body io.Reader, model string
 			},
 		})
 	}
-	prompt := out.InputTokens + out.CacheReadTokens + out.CacheWriteTokens
 	writeJSONLogged(w, http.StatusOK,
-		geminiResponse(model, parts, "STOP", geminiUsageWith(prompt, out.OutputTokens, out.TotalTokens)), entry)
+		geminiResponse(model, parts, "STOP", geminiUsage(entry, &out)), entry)
 }
 
 func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string, entry *usage.Entry) {
@@ -338,6 +324,7 @@ func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string, e
 		case "usage":
 			if entry != nil {
 				entry.SetUsage(ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.CacheWriteTokens, ev.TotalTokens)
+				entry.SetCacheUsage(ev.CacheReadTokens, ev.CacheWriteTokens, ev.CacheReported)
 				entry.SetCredits(ev.Credits)
 			}
 		case "delta":
@@ -378,13 +365,7 @@ func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string, e
 		entry.MarkBodyEnd()
 		entry.SetOutputEstimate(outBuf.String())
 	}
-	prompt, completion, total := 0, 0, 0
-	if entry != nil {
-		prompt = entry.InputTokens + entry.CacheReadTokens + entry.CacheWriteTokens
-		completion = entry.OutputTokens
-		total = entry.TotalTokens
-	}
-	send(geminiResponse(model, []map[string]interface{}{}, "STOP", geminiUsageWith(prompt, completion, total)))
+	send(geminiResponse(model, []map[string]interface{}{}, "STOP", geminiUsage(entry, nil)))
 }
 
 func (s *Server) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) {

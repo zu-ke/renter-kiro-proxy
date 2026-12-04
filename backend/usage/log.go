@@ -63,6 +63,8 @@ type Entry struct {
 	OutputTokens     int     `json:"output_tokens"`
 	CacheReadTokens  int     `json:"cache_read_tokens"`
 	CacheWriteTokens int     `json:"cache_write_tokens"`
+	CacheReported    bool    `json:"cache_reported,omitempty"`
+	CacheEstimated   bool    `json:"cache_estimated,omitempty"`
 	TotalTokens      int     `json:"total_tokens"`
 	Credits          float64 `json:"credits,omitempty"`
 	TokensEstimated  bool    `json:"tokens_estimated,omitempty"`
@@ -168,6 +170,39 @@ func (e *Entry) SetUsage(input, output, cacheRead, cacheWrite, total int) {
 	if total > 0 {
 		e.TotalTokens = total
 	}
+}
+
+// SetCacheUsage 使用上游明确返回的缓存 token；reported 为 false 时不覆盖估算值。
+func (e *Entry) SetCacheUsage(read, write int, reported bool) {
+	if !reported {
+		return
+	}
+	e.CacheReadTokens = max(0, read)
+	e.CacheWriteTokens = max(0, write)
+	e.CacheReported = true
+	e.CacheEstimated = false
+}
+
+// SetEstimatedCache 写入网关基于前缀复用的缓存估算。
+func (e *Entry) SetEstimatedCache(read, write int) {
+	if e.CacheReported {
+		return
+	}
+	e.CacheReadTokens = max(0, read)
+	e.CacheWriteTokens = max(0, write)
+	e.CacheEstimated = true
+}
+
+// UncachedInputTokens 返回未命中缓存的输入 token。
+// Entry.InputTokens 始终保存未缓存输入：Kiro 的 uncachedInputTokens 即此语义，
+// 网关估算时也会先把缓存读写从总输入中扣除。
+func (e *Entry) UncachedInputTokens() int {
+	return max(0, e.InputTokens)
+}
+
+// TotalInputTokens 返回包含缓存命中/写入的总输入 token。
+func (e *Entry) TotalInputTokens() int {
+	return max(0, e.InputTokens+e.CacheReadTokens+e.CacheWriteTokens)
 }
 
 // EstimateTokens 是本地 token 估算：ASCII 约 4 字符/token，非 ASCII 约 1 字符/token。
@@ -711,7 +746,7 @@ func (s *Store) Stats() Stats {
 		if e.Success {
 			success++
 		}
-		st.InputTokens += e.InputTokens
+		st.InputTokens += e.UncachedInputTokens()
 		st.OutputTokens += e.OutputTokens
 		st.CacheReadTokens += e.CacheReadTokens
 		st.CacheWriteTokens += e.CacheWriteTokens
@@ -720,7 +755,7 @@ func (s *Store) Stats() Stats {
 		}
 		total := e.TotalTokens
 		if total == 0 {
-			total = e.InputTokens + e.CacheReadTokens + e.CacheWriteTokens + e.OutputTokens
+			total = e.TotalInputTokens() + e.OutputTokens
 		}
 		tpm += total
 	}

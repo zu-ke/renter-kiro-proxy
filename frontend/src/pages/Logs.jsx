@@ -254,7 +254,7 @@ export function Logs({ apiKey }) {
         <StatBlock
           label="缓存命中率"
           value={activeStats.cache_tracked ? `${Math.round((activeStats.cache_hit_rate || 0) * 100)}%` : '—'}
-          hint={activeStats.cache_tracked ? '来自上游 cache 统计' : '上游未返回缓存统计'}
+          hint={activeStats.cache_tracked ? '网关按前缀复用估算，上游返回时优先采用上游值' : '暂无缓存统计'}
         />
       </div>
 

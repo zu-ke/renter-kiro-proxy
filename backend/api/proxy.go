@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"renter-kiro-proxy/cache"
 	"renter-kiro-proxy/kiro"
 	"renter-kiro-proxy/structured"
 	"renter-kiro-proxy/usage"
@@ -93,6 +94,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	cache.Apply(&req, entry.AccountID, req.Model, entry)
 
 	if spec != nil {
 		out, serr := collectStructured(resp.Body, spec, entry)
@@ -250,6 +252,7 @@ func collectKiroOutput(body io.Reader, entry *usage.Entry) kiroOutput {
 			}
 			if entry != nil {
 				entry.SetUsage(ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.CacheWriteTokens, ev.TotalTokens)
+				entry.SetCacheUsage(ev.CacheReadTokens, ev.CacheWriteTokens, ev.CacheReported)
 				entry.SetCredits(ev.Credits)
 			}
 		case "delta":
@@ -329,7 +332,7 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string, entry *
 		}
 	}
 
-	emit(kiro.AnthropicSSEStart(model))
+	emit(kiro.AnthropicSSEStartWithUsage(model, anthropicUsage(entry, false)))
 	flush()
 
 	index := 0
@@ -426,6 +429,7 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string, entry *
 		case "usage":
 			if entry != nil {
 				entry.SetUsage(event.InputTokens, event.OutputTokens, event.CacheReadTokens, event.CacheWriteTokens, event.TotalTokens)
+				entry.SetCacheUsage(event.CacheReadTokens, event.CacheWriteTokens, event.CacheReported)
 				entry.SetCredits(event.Credits)
 			}
 		case "delta":
@@ -479,7 +483,7 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string, entry *
 	if entry != nil {
 		outputTokens = entry.OutputTokens
 	}
-	emit(kiro.AnthropicSSEStop(stop, outputTokens))
+	emit(kiro.AnthropicSSEStopWithUsage(stop, outputTokens, anthropicUsage(entry, true)))
 	flush()
 }
 
@@ -545,6 +549,7 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string, entr
 		case "usage":
 			if entry != nil {
 				entry.SetUsage(event.InputTokens, event.OutputTokens, event.CacheReadTokens, event.CacheWriteTokens, event.TotalTokens)
+				entry.SetCacheUsage(event.CacheReadTokens, event.CacheWriteTokens, event.CacheReported)
 				entry.SetCredits(event.Credits)
 			}
 		case "delta":
@@ -602,17 +607,7 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string, entr
 		stopReason = "tool_use"
 	}
 
-	usageMap := map[string]int{"input_tokens": 0, "output_tokens": 0}
-	if entry != nil {
-		usageMap["input_tokens"] = entry.InputTokens
-		usageMap["output_tokens"] = entry.OutputTokens
-		if entry.CacheReadTokens > 0 {
-			usageMap["cache_read_input_tokens"] = entry.CacheReadTokens
-		}
-		if entry.CacheWriteTokens > 0 {
-			usageMap["cache_creation_input_tokens"] = entry.CacheWriteTokens
-		}
-	}
+	usageMap := anthropicUsage(entry, true)
 
 	resp := map[string]interface{}{
 		"id":            "msg_kiro",

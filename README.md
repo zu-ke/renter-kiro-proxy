@@ -186,13 +186,27 @@ curl http://<IP>:8181/v1/chat/completions   -H "x-api-key: <面板创建的密�
 - 日志持久化：配置 PostgreSQL 时写入 `kiro_usage_logs` 表（批量异步，重启/换容器不丢）；未配置时追加写入 `LOG_FILE`（JSONL，超过 `LOG_MAX_MB` 轮转一份 `.1`）
 - 内存中保留最近 `LOG_LIMIT` 条用于面板查询（默认 2000），请求/响应体默认各截断到 16 KB（`LOG_BODY_LIMIT`）
 
-**Token 统计说明**：Kiro 上游对部分账号只返回 `stopReason` 和 credits，不返回 tokenUsage。此时输入/输出 token 为本地估算（ASCII 约 4 字符/token，非 ASCII 约 1 字符/token），响应中 `tokens_estimated` 会标记为 `true`；如果上游返回真实 token，则优先使用真实值。
+**Token 统计说明**：Kiro 上游通常只返回 `stopReason` 和 credits，不返回 tokenUsage。此时输入/输出 token 为本地估算（ASCII 约 4 字符/token，非 ASCII 约 1 字符/token），响应中 `tokens_estimated` 会标记为 `true`；如果上游返回真实 token，则优先使用真实值。
 
-**缓存**：
+**缓存读写统计**：Kiro 不返回 cache token 字段，网关按请求前缀复用情况自行估算，并在三种协议的 response usage 中输出，New API 可直接显示「缓存读取 / 缓存写入」：
+
+| 协议 | 缓存读取 | 缓存写入 | 未缓存输入 |
+|------|----------|----------|------------|
+| Anthropic `/v1/messages` | `usage.cache_read_input_tokens` | `usage.cache_creation_input_tokens` | `usage.input_tokens` |
+| OpenAI `/v1/chat/completions` | `usage.prompt_tokens_details.cached_tokens` | `usage.prompt_tokens_details.cache_write_tokens` | `prompt_tokens - cached_tokens - cache_write_tokens` |
+| Gemini `:generateContent` | `usageMetadata.cachedContentTokenCount` | —（Gemini 无对应字段） | `promptTokenCount` 中扣除缓存读取 |
+
+- 估算规则：按 system、tools、历史消息的规范化内容块建立前缀；同一账号 + 模型 + 会话在 5 分钟 TTL 内命中相同前缀记为缓存读取，新增且达到 1024 token 的前缀记为缓存写入，最后一条用户消息不计入缓存
+- 缓存键按内容块而不是原始 JSON 计算，因此同一段文本经 Anthropic / OpenAI / Gemini 协议转换后仍能正确命中
+- 上游若未来开始返回 `cacheReadInputTokens` / `cacheWriteInputTokens`，会优先采用上游值（`cache_reported=true`），不会覆盖；否则使用网关估算（`cache_estimated=true`）
+- 日志字段：`cache_read_tokens`、`cache_write_tokens`、`cache_reported`、`cache_estimated`；`/api/logs/stats` 的缓存命中率使用这些值
+- 估算值是 token 级近似值，不改变 Kiro 实际计费；Kiro 的 credits 仍以 `meteringEvent` 为准
+
+**缓存断点**：
 
 - Anthropic 工具的 `cache_control` 会转换为 Kiro `cachePoint`；未显式标注时在工具列表末尾补一个缓存点
 - system 结束位置、最后一条历史消息也会插入 `cachePoint`，总计最多 4 个断点
-- 上游若返回 `cacheReadInputTokens`/`cacheWriteInputTokens` 会写入日志和 `/api/logs/stats`；未返回时缓存命中率显示为 `—`，不代表缓存未生效
+- 上游若返回 cache token 会写入日志和 `/api/logs/stats`；未返回时由网关估算并照常显示，不再显示为 `—`
 
 ## 密钥体系
 

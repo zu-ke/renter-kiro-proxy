@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"renter-kiro-proxy/cache"
 	"renter-kiro-proxy/kiro"
 	"renter-kiro-proxy/structured"
 	"renter-kiro-proxy/usage"
@@ -110,6 +111,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+	cache.Apply(conv, entry.AccountID, req.Model, entry)
 
 	includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
 	if spec != nil {
@@ -135,10 +137,6 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	openAINonStreamResponse(w, resp.Body, req.Model, entry)
-}
-
-func openAIUsage() map[string]int {
-	return map[string]int{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 }
 
 // openAINonStreamResponse collects Kiro output and emits an OpenAI chat.completion.
@@ -183,20 +181,7 @@ func openAINonStreamResponse(w http.ResponseWriter, body io.Reader, model string
 		finish = "tool_calls"
 	}
 
-	promptTokens := out.InputTokens + out.CacheReadTokens + out.CacheWriteTokens
-	completionTokens := out.OutputTokens
-	totalTokens := out.TotalTokens
-	if totalTokens == 0 {
-		totalTokens = promptTokens + completionTokens
-	}
-	usageMap := map[string]interface{}{
-		"prompt_tokens":     promptTokens,
-		"completion_tokens": completionTokens,
-		"total_tokens":      totalTokens,
-	}
-	if out.CacheReadTokens > 0 {
-		usageMap["prompt_tokens_details"] = map[string]int{"cached_tokens": out.CacheReadTokens}
-	}
+	usageMap := openAIUsage(entry, &out)
 
 	writeJSONLogged(w, http.StatusOK, map[string]interface{}{
 		"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
@@ -306,6 +291,7 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 		case "usage":
 			if entry != nil {
 				entry.SetUsage(ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.CacheWriteTokens, ev.TotalTokens)
+				entry.SetCacheUsage(ev.CacheReadTokens, ev.CacheWriteTokens, ev.CacheReported)
 				entry.SetCredits(ev.Credits)
 			}
 		case "delta":
@@ -353,26 +339,13 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 	send(chunk(map[string]interface{}{}, finish))
 
 	if includeUsage {
-		promptTokens, completionTokens, totalTokens := 0, 0, 0
-		if entry != nil {
-			promptTokens = entry.InputTokens + entry.CacheReadTokens + entry.CacheWriteTokens
-			completionTokens = entry.OutputTokens
-			totalTokens = entry.TotalTokens
-			if totalTokens == 0 {
-				totalTokens = promptTokens + completionTokens
-			}
-		}
 		send(map[string]interface{}{
 			"id":      id,
 			"object":  "chat.completion.chunk",
 			"created": created,
 			"model":   model,
 			"choices": []interface{}{},
-			"usage": map[string]int{
-				"prompt_tokens":     promptTokens,
-				"completion_tokens": completionTokens,
-				"total_tokens":      totalTokens,
-			},
+			"usage":   openAIUsage(entry, nil),
 		})
 	}
 

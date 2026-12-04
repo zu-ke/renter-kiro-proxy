@@ -59,11 +59,11 @@ func ListModels(ctx context.Context, token, region, profileArn string) ([]Catalo
 
 	var parsed struct {
 		Models []struct {
-			ModelID     string `json:"modelId"`
-			RateMultiplier float64 `json:"rateMultiplier"`
-			RateUnit       string  `json:"rateUnit"`
+			ModelID             string   `json:"modelId"`
+			RateMultiplier      float64  `json:"rateMultiplier"`
+			RateUnit            string   `json:"rateUnit"`
 			SupportedInputTypes []string `json:"supportedInputTypes"`
-			TokenLimits struct {
+			TokenLimits         struct {
 				MaxInputTokens  int `json:"maxInputTokens"`
 				MaxOutputTokens int `json:"maxOutputTokens"`
 			} `json:"tokenLimits"`

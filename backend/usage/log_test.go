@@ -111,3 +111,30 @@ func TestQueryOffsetAndNewestFirst(t *testing.T) {
 		t.Fatalf("offset: %+v", logs)
 	}
 }
+
+func TestUpstreamCacheReportOverridesEstimate(t *testing.T) {
+	e := &Entry{InputTokens: 500}
+	e.SetEstimatedCache(300, 200)
+	if !e.CacheEstimated || e.CacheReported {
+		t.Fatalf("estimated flags = %v/%v", e.CacheEstimated, e.CacheReported)
+	}
+	e.SetCacheUsage(111, 222, true)
+	if e.CacheReadTokens != 111 || e.CacheWriteTokens != 222 {
+		t.Fatalf("cache = %d/%d, want 111/222", e.CacheReadTokens, e.CacheWriteTokens)
+	}
+	if !e.CacheReported || e.CacheEstimated {
+		t.Fatalf("reported flags = %v/%v", e.CacheReported, e.CacheEstimated)
+	}
+	if e.TotalInputTokens() != 833 {
+		t.Fatalf("total input = %d, want 833", e.TotalInputTokens())
+	}
+}
+
+func TestUnreportedCacheDoesNotOverrideEstimate(t *testing.T) {
+	e := &Entry{InputTokens: 500}
+	e.SetEstimatedCache(300, 200)
+	e.SetCacheUsage(0, 0, false)
+	if e.CacheReadTokens != 300 || e.CacheWriteTokens != 200 || !e.CacheEstimated {
+		t.Fatalf("estimate overwritten: %+v", e)
+	}
+}

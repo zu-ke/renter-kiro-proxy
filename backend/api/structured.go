@@ -117,17 +117,7 @@ func structuredAnthropicNonStream(w http.ResponseWriter, out kiroOutput, model s
 	content = append(content, anthropicToolBlocks(out)...)
 
 	stop, _ := structuredStopReason(out)
-	usageMap := map[string]int{"input_tokens": 0, "output_tokens": 0}
-	if entry != nil {
-		usageMap["input_tokens"] = entry.InputTokens
-		usageMap["output_tokens"] = entry.OutputTokens
-		if entry.CacheReadTokens > 0 {
-			usageMap["cache_read_input_tokens"] = entry.CacheReadTokens
-		}
-		if entry.CacheWriteTokens > 0 {
-			usageMap["cache_creation_input_tokens"] = entry.CacheWriteTokens
-		}
-	}
+	usageMap := anthropicUsage(entry, true)
 	writeJSONLogged(w, http.StatusOK, map[string]interface{}{
 		"id":            "msg_kiro",
 		"type":          "message",
@@ -161,7 +151,7 @@ func structuredAnthropicStream(w http.ResponseWriter, out kiroOutput, model stri
 		}
 	}
 
-	emit(kiro.AnthropicSSEStart(model))
+	emit(kiro.AnthropicSSEStartWithUsage(model, anthropicUsage(entry, false)))
 	flush()
 
 	index := 0
@@ -205,7 +195,7 @@ func structuredAnthropicStream(w http.ResponseWriter, out kiroOutput, model stri
 	if outputTokens == 0 && entry != nil {
 		outputTokens = entry.OutputTokens
 	}
-	emit(kiro.AnthropicSSEStop(stop, outputTokens))
+	emit(kiro.AnthropicSSEStopWithUsage(stop, outputTokens, anthropicUsage(entry, true)))
 	flush()
 }
 
@@ -226,20 +216,7 @@ func structuredOpenAINonStream(w http.ResponseWriter, out kiroOutput, model stri
 	}
 	_, finish := structuredStopReason(out)
 
-	promptTokens := out.InputTokens + out.CacheReadTokens + out.CacheWriteTokens
-	completionTokens := out.OutputTokens
-	totalTokens := out.TotalTokens
-	if totalTokens == 0 {
-		totalTokens = promptTokens + completionTokens
-	}
-	usageMap := map[string]interface{}{
-		"prompt_tokens":     promptTokens,
-		"completion_tokens": completionTokens,
-		"total_tokens":      totalTokens,
-	}
-	if out.CacheReadTokens > 0 {
-		usageMap["prompt_tokens_details"] = map[string]int{"cached_tokens": out.CacheReadTokens}
-	}
+	usageMap := openAIUsage(entry, &out)
 
 	writeJSONLogged(w, http.StatusOK, map[string]interface{}{
 		"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
@@ -310,26 +287,13 @@ func structuredOpenAIStream(w http.ResponseWriter, out kiroOutput, model string,
 	send(chunk(map[string]interface{}{}, finish))
 
 	if includeUsage {
-		promptTokens, completionTokens, totalTokens := 0, 0, 0
-		if entry != nil {
-			promptTokens = entry.InputTokens + entry.CacheReadTokens + entry.CacheWriteTokens
-			completionTokens = entry.OutputTokens
-			totalTokens = entry.TotalTokens
-			if totalTokens == 0 {
-				totalTokens = promptTokens + completionTokens
-			}
-		}
 		send(map[string]interface{}{
 			"id":      id,
 			"object":  "chat.completion.chunk",
 			"created": created,
 			"model":   model,
 			"choices": []interface{}{},
-			"usage": map[string]int{
-				"prompt_tokens":     promptTokens,
-				"completion_tokens": completionTokens,
-				"total_tokens":      totalTokens,
-			},
+			"usage":   openAIUsage(entry, nil),
 		})
 	}
 
@@ -351,9 +315,8 @@ func structuredGeminiNonStream(w http.ResponseWriter, out kiroOutput, model stri
 		parts = append(parts, map[string]interface{}{"text": out.Text})
 	}
 	parts = append(parts, geminiToolParts(out)...)
-	prompt := out.InputTokens + out.CacheReadTokens + out.CacheWriteTokens
 	writeJSONLogged(w, http.StatusOK,
-		geminiResponse(model, parts, "STOP", geminiUsageWith(prompt, out.OutputTokens, out.TotalTokens)), entry)
+		geminiResponse(model, parts, "STOP", geminiUsage(entry, &out)), entry)
 }
 
 // structuredGeminiStream 先收集并校验，再按 Gemini SSE 格式补发。
@@ -391,6 +354,5 @@ func structuredGeminiStream(w http.ResponseWriter, out kiroOutput, model string,
 		parts = append(parts, map[string]interface{}{"text": out.Text})
 	}
 	parts = append(parts, geminiToolParts(out)...)
-	prompt := out.InputTokens + out.CacheReadTokens + out.CacheWriteTokens
-	send(geminiResponse(model, parts, "STOP", geminiUsageWith(prompt, out.OutputTokens, out.TotalTokens)))
+	send(geminiResponse(model, parts, "STOP", geminiUsage(entry, &out)))
 }

@@ -616,6 +616,7 @@ type KiroEvent struct {
 	TotalTokens      int
 	CacheReadTokens  int
 	CacheWriteTokens int
+	CacheReported    bool
 	Credits          float64
 }
 
@@ -675,26 +676,41 @@ func ParseKiroEvent(msg EventMessage) (*KiroEvent, error) {
 		return ev, nil
 	case "metadataEvent":
 		var payload struct {
-			TokenUsage struct {
-				UncachedInputTokens   int `json:"uncachedInputTokens"`
-				OutputTokens          int `json:"outputTokens"`
-				TotalTokens           int `json:"totalTokens"`
-				CacheReadInputTokens  int `json:"cacheReadInputTokens"`
-				CacheWriteInputTokens int `json:"cacheWriteInputTokens"`
+			TokenUsage *struct {
+				UncachedInputTokens   *int `json:"uncachedInputTokens"`
+				OutputTokens          *int `json:"outputTokens"`
+				TotalTokens           *int `json:"totalTokens"`
+				CacheReadInputTokens  *int `json:"cacheReadInputTokens"`
+				CacheWriteInputTokens *int `json:"cacheWriteInputTokens"`
 			} `json:"tokenUsage"`
 		}
 		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
 			return nil, err
 		}
+		if payload.TokenUsage == nil {
+			return &KiroEvent{Type: "usage"}, nil
+		}
 		tu := payload.TokenUsage
-		return &KiroEvent{
-			Type:             "usage",
-			InputTokens:      tu.UncachedInputTokens,
-			OutputTokens:     tu.OutputTokens,
-			TotalTokens:      tu.TotalTokens,
-			CacheReadTokens:  tu.CacheReadInputTokens,
-			CacheWriteTokens: tu.CacheWriteInputTokens,
-		}, nil
+		ev := &KiroEvent{
+			Type:          "usage",
+			CacheReported: tu.CacheReadInputTokens != nil || tu.CacheWriteInputTokens != nil,
+		}
+		if tu.UncachedInputTokens != nil {
+			ev.InputTokens = *tu.UncachedInputTokens
+		}
+		if tu.OutputTokens != nil {
+			ev.OutputTokens = *tu.OutputTokens
+		}
+		if tu.TotalTokens != nil {
+			ev.TotalTokens = *tu.TotalTokens
+		}
+		if tu.CacheReadInputTokens != nil {
+			ev.CacheReadTokens = *tu.CacheReadInputTokens
+		}
+		if tu.CacheWriteInputTokens != nil {
+			ev.CacheWriteTokens = *tu.CacheWriteInputTokens
+		}
+		return ev, nil
 	case "meteringEvent":
 		var payload struct {
 			Usage        float64 `json:"usage"`
@@ -727,6 +743,20 @@ func sse(event, data string) string {
 
 // AnthropicSSEStart 返回流开始事件（含 usage 字段，与官方一致）。
 func AnthropicSSEStart(model string) string {
+	return AnthropicSSEStartWithUsage(model, nil)
+}
+
+// AnthropicSSEStartWithUsage 允许在 message_start 中带 input/cache usage。
+func AnthropicSSEStartWithUsage(model string, usage map[string]int) string {
+	if usage == nil {
+		usage = map[string]int{}
+	}
+	if _, ok := usage["input_tokens"]; !ok {
+		usage["input_tokens"] = 0
+	}
+	if _, ok := usage["output_tokens"]; !ok {
+		usage["output_tokens"] = 0
+	}
 	msg1, _ := json.Marshal(map[string]interface{}{
 		"type": "message_start",
 		"message": map[string]interface{}{
@@ -737,7 +767,7 @@ func AnthropicSSEStart(model string) string {
 			"content":       []interface{}{},
 			"stop_reason":   nil,
 			"stop_sequence": nil,
-			"usage":         map[string]int{"input_tokens": 0, "output_tokens": 0},
+			"usage":         usage,
 		},
 	})
 	return sse("message_start", string(msg1))
@@ -840,13 +870,22 @@ func AnthropicBlockStop(index int) string {
 
 // AnthropicSSEStop 返回流结束事件。
 func AnthropicSSEStop(stopReason string, outputTokens int) string {
+	return AnthropicSSEStopWithUsage(stopReason, outputTokens, nil)
+}
+
+// AnthropicSSEStopWithUsage 在 message_delta 中带上 output 及 input/cache usage。
+func AnthropicSSEStopWithUsage(stopReason string, outputTokens int, usage map[string]int) string {
 	if stopReason == "" {
 		stopReason = "end_turn"
 	}
+	if usage == nil {
+		usage = map[string]int{}
+	}
+	usage["output_tokens"] = outputTokens
 	msg2, _ := json.Marshal(map[string]interface{}{
 		"type":  "message_delta",
 		"delta": map[string]string{"stop_reason": stopReason, "stop_sequence": ""},
-		"usage": map[string]int{"output_tokens": outputTokens},
+		"usage": usage,
 	})
 	msg3, _ := json.Marshal(map[string]interface{}{"type": "message_stop"})
 	return sse("message_delta", string(msg2)) + sse("message_stop", string(msg3)) + "data: [DONE]\n\n"
