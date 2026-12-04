@@ -45,28 +45,14 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
 		return
 	}
-	if len(req.Messages) == 0 {
-		writeAnthropicError(w, http.StatusBadRequest, "messages array is required")
-		return
-	}
 
-	modelID := kiro.KiroModelID(req.Model)
-	if !s.store.isAllowed(modelID) {
-		writeAnthropicError(w, http.StatusBadRequest, fmt.Sprintf("model %q is not enabled on this proxy", req.Model))
-		return
-	}
-
-	profileArn := s.pool.PickProfileArn()
-
-	payload, err := kiro.ToKiroPayload(&req, profileArn)
+	resp, err := s.prepareAndSend(r.Context(), &req)
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, fmt.Sprintf("failed to build kiro payload: %v", err))
-		return
-	}
-
-	resp, err := s.pool.SendRequest(r.Context(), payload)
-	if err != nil {
-		writeAnthropicError(w, http.StatusServiceUnavailable, fmt.Sprintf("upstream error: %v", err))
+		if se, ok := err.(*statusError); ok {
+			writeAnthropicError(w, se.status, se.msg)
+			return
+		}
+		writeAnthropicError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
 	defer resp.Body.Close()
@@ -76,6 +62,105 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	} else {
 		nonStreamResponse(w, resp.Body, req.Model)
 	}
+}
+
+// statusError 表示可以直接映射为 HTTP 状态码的请求错误。
+type statusError struct {
+	status int
+	msg    string
+}
+
+func (e *statusError) Error() string { return e.msg }
+
+// prepareAndSend 校验模型白名单、构造 Kiro payload 并发送请求。
+func (s *Server) prepareAndSend(ctx context.Context, req *kiro.AnthropicRequest) (*http.Response, error) {
+	if len(req.Messages) == 0 {
+		return nil, &statusError{http.StatusBadRequest, "messages array is required"}
+	}
+
+	modelID := kiro.KiroModelID(req.Model)
+	if !s.store.isAllowed(modelID) {
+		return nil, &statusError{http.StatusBadRequest, fmt.Sprintf("model %q is not enabled on this proxy", req.Model)}
+	}
+
+	payload, err := kiro.ToKiroPayload(req, s.pool.PickProfileArn())
+	if err != nil {
+		return nil, &statusError{http.StatusBadRequest, fmt.Sprintf("failed to build kiro payload: %v", err)}
+	}
+
+	resp, err := s.pool.SendRequest(ctx, payload)
+	if err != nil {
+		return nil, &statusError{http.StatusServiceUnavailable, fmt.Sprintf("upstream error: %v", err)}
+	}
+	return resp, nil
+}
+
+func timeoutContext(r *http.Request, d time.Duration) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(r.Context(), d)
+}
+
+// readKiroEvents 读取上游事件流，忽略解析失败的事件，结束或出错时返回。
+func readKiroEvents(body io.Reader, handle func(*kiro.KiroEvent)) {
+	for {
+		msg, err := kiro.ReadEventMessage(body)
+		if err != nil {
+			return
+		}
+		event, err := kiro.ParseKiroEvent(msg)
+		if err != nil || event == nil {
+			continue
+		}
+		if event.Done {
+			return
+		}
+		handle(event)
+	}
+}
+
+// kiroToolCall 是一次完整的工具调用。
+type kiroToolCall struct {
+	ID    string
+	Name  string
+	Input string
+}
+
+// collectKiroOutput 收集非流式响应中的文本与工具调用。
+func collectKiroOutput(body io.Reader) (string, []kiroToolCall) {
+	var text strings.Builder
+	var tools []kiroToolCall
+	var current *kiroToolCall
+
+	flush := func() {
+		if current != nil {
+			tools = append(tools, *current)
+			current = nil
+		}
+	}
+
+	readKiroEvents(body, func(ev *kiro.KiroEvent) {
+		switch ev.Type {
+		case "delta":
+			text.WriteString(ev.Content)
+		case "toolUse":
+			if ev.ToolUseID != "" && current != nil && ev.ToolUseID != current.ID {
+				flush()
+			}
+			if current == nil {
+				current = &kiroToolCall{ID: ev.ToolUseID}
+			}
+			if ev.ToolName != "" {
+				current.Name = ev.ToolName
+			}
+			if ev.ToolInput != "" {
+				current.Input += ev.ToolInput
+			}
+			if ev.ToolStop {
+				flush()
+			}
+		}
+	})
+	flush()
+	return text.String(), tools
 }
 
 // toolAcc 累积一条工具调用的流式输入。
@@ -339,18 +424,33 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	catalog := s.enabledCatalog()
 	models := make([]map[string]interface{}, 0, len(catalog))
 	for _, m := range catalog {
+		id := kiro.AnthropicModelID(m.ID)
+		// 超集：同时满足 OpenAI（object/owned_by/created）与
+		// Anthropic（type/display_name/created_at）两套模型列表格式。
 		models = append(models, map[string]interface{}{
-			"id":               kiro.AnthropicModelID(m.ID),
-			"object":           "model",
-			"created":          1700000000,
-			"owned_by":         "kiro",
-			"kiro_id":          m.ID,
-			"max_input_tokens": m.MaxInputTokens,
+			"id":                id,
+			"object":            "model",
+			"created":           1700000000,
+			"owned_by":          "kiro",
+			"type":              "model",
+			"display_name":      id,
+			"created_at":        "2024-11-01T00:00:00Z",
+			"kiro_id":           m.ID,
+			"max_input_tokens":  m.MaxInputTokens,
 			"max_output_tokens": m.MaxOutputTokens,
 		})
 	}
+
+	firstID, lastID := "", ""
+	if len(models) > 0 {
+		firstID = models[0]["id"].(string)
+		lastID = models[len(models)-1]["id"].(string)
+	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{
-		"object": "list",
-		"data":   models,
+		"object":   "list",
+		"data":     models,
+		"has_more": false,
+		"first_id": firstID,
+		"last_id":  lastID,
 	})
 }

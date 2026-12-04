@@ -40,11 +40,14 @@ export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
 | system prompt | ✅ |
 | 多轮历史 | ✅ |
 | 工具调用（tools / tool_use / tool_result） | ✅ 含流式与结果回传 |
-| 模型目录实时拉取（ListAvailableModels） | ✅ |
+| OpenAI `/v1/chat/completions` 兼容 | ✅ 流式/非流式/工具调用 |
+| Gemini `generateContent` 兼容 | ✅ 流式/非流式/工具调用 |
+| 模型目录实时拉取（ListAvailableModels） | ✅ 23+ 模型 |
+| 模型列表格式 | ✅ OpenAI/Anthropic 超集 + Gemini `/v1beta/models` |
 | 下游模型白名单 | ✅ 面板开关控制 |
 | `/v1/messages/count_tokens` | ✅ 粗略估算 |
 | Anthropic 官方错误信封 | ✅ `{"type":"error","error":{...}}` |
-| 图片输入 | ❌ 暂不支持 |
+| 图片输入 | ❌ 暂不支持（三种协议均返回明确错误） |
 | token 用量统计 | 返回 0（未做统计） |
 
 ## API
@@ -53,7 +56,12 @@ export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
 |------|------|
 | `POST /v1/messages` | Anthropic Messages（流式/非流式/工具调用） |
 | `POST /v1/messages/count_tokens` | 输入 token 估算 |
-| `GET /v1/models` | 当前对下游开放的模型（白名单过滤后） |
+| `GET /v1/models` | 模型列表（OpenAI + Anthropic 字段超集，白名单过滤后） |
+| `POST /v1/chat/completions` | OpenAI Chat Completions 兼容（流式/非流式/工具调用） |
+| `GET /v1beta/models` | Gemini 模型列表 |
+| `POST /v1beta/models/{model}:generateContent` | Gemini 生成 |
+| `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | Gemini 流式生成 |
+| `POST /v1beta/models/{model}:countTokens` | Gemini token 估算 |
 | `GET /api/stats` | 全局统计（含 totalRetries） |
 | `GET /api/accounts` | 账号列表（脱敏，含额度/失败/重试） |
 | `POST /api/accounts` | 导入账号（对象或数组） |
@@ -71,6 +79,34 @@ export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
 | `POST /api/accounts/:id/diagnose` | 分步诊断：令牌/代理/目录/额度/对话请求 |
 | `PUT /api/accounts/:id/proxy` | 设置账号代理 `{"proxy_url":"http://…\|socks5://…\|"}` |
 | `GET /health` | 健康检查（免鉴权） |
+
+## 协议兼容与客户端接入
+
+三种协议共用同一个 `PROXY_API_KEY` 和账号池，模型 ID 统一使用 `claude-sonnet-4-6` 这类写法。
+
+OpenAI SDK：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://<你的IP>:8181/v1", api_key="<PROXY_API_KEY>")
+resp = client.chat.completions.create(
+    model="claude-sonnet-4-6",
+    messages=[{"role": "user", "content": "hello"}],
+)
+```
+
+Gemini 风格（`x-goog-api-key` 或 Bearer 均可）：
+
+```bash
+curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
+  -H "x-goog-api-key: <PROXY_API_KEY>" -H "Content-Type: application/json" \
+  -d '{"contents":[{"role":"user","parts":[{"text":"hello"}]}]}'
+```
+
+流式用 `:streamGenerateContent?alt=sse`。模型列表：`GET /v1beta/models`。
+
+说明：上游 Kiro 只有 Claude 系列模型，OpenAI/Gemini 支持是协议适配层；图片输入、embeddings、音频/视频生成暂不支持，会返回明确的 400/501 错误。
 
 ## 多账号调度
 

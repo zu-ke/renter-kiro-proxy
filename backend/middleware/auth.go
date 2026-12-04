@@ -16,6 +16,9 @@ func APIKeyAuth(apiKey string) func(http.Handler) http.Handler {
 			} else {
 				key = r.Header.Get("x-api-key")
 			}
+			if key == "" {
+				key = r.Header.Get("x-goog-api-key")
+			}
 			if key != apiKey {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnauthorized)

@@ -43,6 +43,13 @@ func (s *Server) NewRouter() http.Handler {
 	mux.Handle("/v1/messages/count_tokens", auth(http.HandlerFunc(s.handleCountTokens)))
 	mux.Handle("/v1/models", auth(http.HandlerFunc(s.handleModels)))
 
+	// OpenAI-compatible endpoints
+	mux.Handle("/v1/chat/completions", auth(http.HandlerFunc(s.handleChatCompletions)))
+
+	// Gemini-compatible endpoints
+	mux.Handle("/v1beta/models", auth(http.HandlerFunc(s.handleGemini)))
+	mux.Handle("/v1beta/models/", auth(http.HandlerFunc(s.handleGemini)))
+
 	// Admin endpoints (API key required)
 	mux.Handle("/api/accounts", auth(http.HandlerFunc(s.handleAccounts)))
 	mux.Handle("/api/accounts/", auth(http.HandlerFunc(s.handleAccountByID)))
