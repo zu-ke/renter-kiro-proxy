@@ -12,6 +12,7 @@ import (
 	"kiro-proxy/config"
 	"kiro-proxy/middleware"
 	"kiro-proxy/pool"
+	"kiro-proxy/storage"
 	"kiro-proxy/usage"
 )
 
@@ -25,11 +26,22 @@ type Server struct {
 }
 
 func NewServer(cfg *config.Config, p *pool.Pool) *Server {
+	kv := storage.NewFileKV(map[string]string{
+		"models":   cfg.ModelsFile,
+		"apikeys":  cfg.APIKeysFile,
+		"accounts": cfg.AccountsFile,
+		"settings": cfg.SettingsFile,
+	})
+	return NewServerWithKV(cfg, p, kv)
+}
+
+// NewServerWithKV 使用指定持久化后端（文件或 PostgreSQL）创建服务。
+func NewServerWithKV(cfg *config.Config, p *pool.Pool, kv storage.KV) *Server {
 	s := &Server{
 		cfg:   cfg,
 		pool:  p,
-		store: newModelStore(cfg.ModelsFile),
-		keys:  newKeyStore(cfg.APIKeysFile),
+		store: newModelStoreKV(kv),
+		keys:  newKeyStoreKV(kv),
 		logs:  usage.NewStore(cfg.LogLimit, cfg.LogBodyLimit),
 	}
 	if err := s.keys.load(); err != nil {
@@ -42,6 +54,21 @@ func NewServer(cfg *config.Config, p *pool.Pool) *Server {
 		_ = s.store.refresh(ctx, s.catalogCreds)
 	}()
 	return s
+}
+
+// EnableLogFile 启用 JSONL 使用日志持久化。
+func (s *Server) EnableLogFile(path string, maxMB int) error {
+	return s.logs.EnablePersistence(path, maxMB)
+}
+
+// EnableLogSink 启用外部使用日志后端（PostgreSQL）。
+func (s *Server) EnableLogSink(sink usage.Sink) error {
+	return s.logs.EnableSink(sink)
+}
+
+// Close 刷新并关闭使用日志后端。
+func (s *Server) Close() error {
+	return s.logs.Close()
 }
 
 // NewRouter builds and returns the HTTP mux.
@@ -118,6 +145,20 @@ type responseWriter struct {
 func (rw *responseWriter) WriteHeader(code int) {
 	rw.status = code
 	rw.ResponseWriter.WriteHeader(code)
+}
+
+// Flush 把 Flusher 透传给底层 ResponseWriter。
+// 没有这个方法时，流式处理器里的 w.(http.Flusher) 断言失败，
+// SSE 数据会滞留在 Go 的缓冲里直到请求结束，首字延迟会明显变差。
+func (rw *responseWriter) Flush() {
+	if f, ok := rw.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap 支持 http.NewResponseController。
+func (rw *responseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
 }
 
 // handleAccountByID dispatches sub-paths under /api/accounts/:id/...

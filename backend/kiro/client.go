@@ -35,10 +35,12 @@ type Client struct {
 // 为空表示直连。
 func NewClient(machineID, kiroVersion, region, proxyURL string) *Client {
 	transport := &http.Transport{
-		ForceAttemptHTTP2:   true,
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 10,
-		IdleConnTimeout:     90 * time.Second,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          512,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
 	}
 	if proxyURL != "" {
 		if u, err := url.Parse(proxyURL); err == nil {
@@ -159,7 +161,9 @@ func (e *UpstreamError) Error() string {
 // SendRequest sends one JSON payload to the Kiro runtime endpoint and returns
 // the raw HTTP response (event stream body). The caller owns the response body.
 func (c *Client) SendRequest(ctx context.Context, payload []byte) (*http.Response, error) {
-	jitterSleep(50, 200)
+	// 仅保留极小抖动打散同刻并发，不再为每个请求固定等待 50–200ms，
+	// 这是首字延迟的主要来源之一。
+	jitterSleep(0, 15)
 
 	endpoint := fmt.Sprintf("https://runtime.%s.kiro.dev/", c.region)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))

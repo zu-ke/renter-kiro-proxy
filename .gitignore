@@ -1,6 +1,7 @@
 # 密钥与本地状态
 .env
 data/
+pgdata/
 *.log
 
 # 前端依赖与构建产物

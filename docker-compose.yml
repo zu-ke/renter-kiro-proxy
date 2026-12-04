@@ -1,5 +1,31 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-kiro}
+      POSTGRES_USER: ${POSTGRES_USER:-kiro}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kiro-change-me}
+    volumes:
+      - ./pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    deploy:
+      resources:
+        limits:
+          cpus: "2"
+          memory: 1G
+        reservations:
+          cpus: "0.5"
+          memory: 128M
+
   kiro-proxy:
+    depends_on:
+      postgres:
+        condition: service_healthy
     image: zukedog/kiro-proxy:latest
     build:
       context: .
@@ -12,6 +38,13 @@ services:
     environment:
       PROXY_API_KEY: ${PROXY_API_KEY}
       PORT: "8080"
+      DATABASE_URL: postgres://${POSTGRES_USER:-kiro}:${POSTGRES_PASSWORD:-kiro-change-me}@postgres:5432/${POSTGRES_DB:-kiro}?sslmode=disable
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-20}
+      USAGE_RETENTION_DAYS: ${USAGE_RETENTION_DAYS:-30}
+      LOG_FILE: ${LOG_FILE:-/app/data/usage.jsonl}
+      LOG_MAX_MB: ${LOG_MAX_MB:-256}
+      EVENTS_FILE: ${EVENTS_FILE:-/app/data/events.json}
+      STATS_FILE: ${STATS_FILE:-/app/data/stats.json}
       ACCOUNTS_FILE: ${ACCOUNTS_FILE:-/app/data/accounts.json}
       APIKEYS_FILE: ${APIKEYS_FILE:-/app/data/apikeys.json}
       LOG_LEVEL: ${LOG_LEVEL:-info}

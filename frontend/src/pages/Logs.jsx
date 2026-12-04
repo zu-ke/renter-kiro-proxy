@@ -194,13 +194,13 @@ export function Logs({ apiKey }) {
         .log-stat-value { font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; }
         .log-stat-hint { font-size: 0.7rem; color: var(--content-tertiary, var(--content-secondary)); }
         .log-table { width: 100%; overflow-x: auto; }
-        .log-row { display: grid; grid-template-columns: 115px minmax(150px, 1.2fr) minmax(120px, 1fr) 78px 96px 82px 90px 88px minmax(90px, 1fr);
+        .log-row { display: grid; grid-template-columns: 115px minmax(150px, 1.2fr) minmax(120px, 1fr) 78px 66px 96px 82px 90px 88px minmax(90px, 1fr);
           gap: 10px; align-items: center; padding: 10px 14px; border-top: 1px solid var(--separator);
           font-size: 0.8125rem; cursor: pointer; }
         .log-row:hover { background: var(--fill-quaternary, rgba(0,0,0,0.03)); }
         .log-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
         .log-row em { display: block; font-style: normal; font-size: 0.7rem; color: var(--content-secondary); }
-        .log-row-head { display: grid; grid-template-columns: 115px minmax(150px, 1.2fr) minmax(120px, 1fr) 78px 96px 82px 90px 88px minmax(90px, 1fr);
+        .log-row-head { display: grid; grid-template-columns: 115px minmax(150px, 1.2fr) minmax(120px, 1fr) 78px 66px 96px 82px 90px 88px minmax(90px, 1fr);
           gap: 10px; padding: 10px 14px; font-size: 0.7rem; color: var(--content-secondary);
           text-transform: uppercase; letter-spacing: 0.04em; }
         .log-detail { padding: 12px 14px 16px; background: var(--fill-quaternary, rgba(0,0,0,0.025));
@@ -214,9 +214,10 @@ export function Logs({ apiKey }) {
           background: var(--surface-sunken, var(--fill-quaternary, #f6f6f8)); border-radius: 8px; font-size: 0.75rem;
           font-family: ui-monospace, "SF Mono", monospace; }
         .log-codes { display: inline-flex; gap: 4px; flex-wrap: wrap; }
+        .log-type-badge { font-size: 0.7rem; padding: 2px 6px; }
         @media (max-width: 900px) {
-          .log-row, .log-row-head { grid-template-columns: 96px minmax(130px, 1fr) 70px 86px 76px 80px; }
-          .log-col-hide { display: none; }
+          .log-row, .log-row-head { grid-template-columns: 92px minmax(120px, 1fr) 66px 84px 76px 80px; }
+          .log-col-hide, .log-col-type { display: none; }
         }
       `}</style>
 
@@ -336,6 +337,7 @@ export function Logs({ apiKey }) {
           <span>模型 / 协议</span>
           <span>账号</span>
           <span>状态</span>
+          <span>类型</span>
           <span>Tokens 入/出</span>
           <span className="log-col-hide">首字</span>
           <span>总耗时</span>
@@ -376,9 +378,7 @@ export function Logs({ apiKey }) {
                 <span>{fmtTime(e.time)}</span>
                 <span>
                   <strong>{e.model || '—'}</strong>
-                  <em>
-                    {e.protocol} · {e.stream ? '流式' : '非流式'}
-                  </em>
+                  <em>{e.protocol}</em>
                 </span>
                 <span title={e.account_id}>
                   {shortId(e.account_id)}
@@ -391,6 +391,9 @@ export function Logs({ apiKey }) {
                   >
                     {e.http_status}
                   </span>
+                </span>
+                <span>
+                  <span className="badge badge-neutral log-type-badge">{e.stream ? '流式' : '非流式'}</span>
                 </span>
                 <span title={e.tokens_estimated ? '本地估算' : '上游返回'}>
                   {fmtNum(e.input_tokens)} / {fmtNum(e.output_tokens)}

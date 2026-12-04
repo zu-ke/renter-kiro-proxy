@@ -1,8 +1,13 @@
 package usage
 
 import (
+	"bufio"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
+	"log"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -407,12 +412,27 @@ func matchesErrors(e *Entry, keywords []string) bool {
 	return false
 }
 
+// Sink 是使用日志的持久化后端（PostgreSQL 等）。
+type Sink interface {
+	Load(limit int) ([][]byte, error)
+	Append(row []byte) error
+	Clear() error
+	Close() error
+}
+
 // Store 是日志环形缓冲区。
 type Store struct {
 	mu        sync.RWMutex
 	entries   []*Entry
 	max       int
 	bodyLimit int
+
+	fileMu   sync.Mutex
+	path     string
+	file     *os.File
+	fileSize int64
+	maxBytes int64
+	sink     Sink
 }
 
 func NewStore(max, bodyLimit int) *Store {
@@ -427,16 +447,184 @@ func NewStore(max, bodyLimit int) *Store {
 
 func (s *Store) BodyLimit() int { return s.bodyLimit }
 
+// EnablePersistence 加载历史日志并以追加方式写入 JSONL 文件。
+// 文件超过 maxMB 时轮转为 path+".1"（只保留一份旧文件）。
+func (s *Store) EnablePersistence(path string, maxMB int) error {
+	if path == "" {
+		return nil
+	}
+	if maxMB <= 0 {
+		maxMB = 64
+	}
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+
+	s.path = path
+	s.maxBytes = int64(maxMB) << 20
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+
+	s.loadFile(path + ".1")
+	s.loadFile(path)
+	s.mu.Lock()
+	if len(s.entries) > s.max {
+		s.entries = s.entries[len(s.entries)-s.max:]
+	}
+	s.mu.Unlock()
+
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	s.file = f
+	if st, err := f.Stat(); err == nil {
+		s.fileSize = st.Size()
+	}
+	return nil
+}
+
+func (s *Store) loadFile(path string) {
+	f, err := os.Open(path)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if len(strings.TrimSpace(string(line))) == 0 {
+			continue
+		}
+		var e Entry
+		if err := json.Unmarshal(line, &e); err != nil || e.ID == "" {
+			continue
+		}
+		s.mu.Lock()
+		s.entries = append(s.entries, &e)
+		s.mu.Unlock()
+	}
+}
+
+// EnableSink 从持久化后端（如 PostgreSQL）加载最近日志，后续写入该后端。
+func (s *Store) EnableSink(sink Sink) error {
+	rows, err := sink.Load(s.max)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	start := 0
+	if len(s.entries)+len(rows) > s.max {
+		start = len(rows) - (s.max - len(s.entries))
+		if start < 0 {
+			start = 0
+		}
+	}
+	for _, raw := range rows[start:] {
+		var e Entry
+		if json.Unmarshal(raw, &e) == nil && e.ID != "" {
+			s.entries = append(s.entries, &e)
+		}
+	}
+	if len(s.entries) > s.max {
+		s.entries = s.entries[len(s.entries)-s.max:]
+	}
+	s.mu.Unlock()
+
+	s.fileMu.Lock()
+	s.sink = sink
+	s.fileMu.Unlock()
+	return nil
+}
+
+// Close 刷新并关闭日志文件/持久化后端。
+func (s *Store) Close() error {
+	s.fileMu.Lock()
+	if s.sink != nil {
+		sink := s.sink
+		s.sink = nil
+		s.fileMu.Unlock()
+		return sink.Close()
+	}
+	if s.file == nil {
+		s.fileMu.Unlock()
+		return nil
+	}
+	err := s.file.Sync()
+	cerr := s.file.Close()
+	s.file = nil
+	s.fileMu.Unlock()
+	if err != nil {
+		return err
+	}
+	return cerr
+}
+
+// Add 写入内存环形缓冲，并追加到磁盘日志。
 func (s *Store) Add(e *Entry) {
 	if e == nil {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.entries = append(s.entries, e)
 	if len(s.entries) > s.max {
 		s.entries = s.entries[len(s.entries)-s.max:]
 	}
+	s.mu.Unlock()
+
+	s.fileMu.Lock()
+	sink := s.sink
+	s.fileMu.Unlock()
+	if sink != nil {
+		if data, err := json.Marshal(e); err == nil {
+			_ = sink.Append(data)
+		}
+		return
+	}
+	s.appendToFile(e)
+}
+
+func (s *Store) appendToFile(e *Entry) {
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
+	if s.file == nil {
+		return
+	}
+	data, err := json.Marshal(e)
+	if err != nil {
+		return
+	}
+	data = append(data, '\n')
+	if s.maxBytes > 0 && s.fileSize > 0 && s.fileSize+int64(len(data)) > s.maxBytes {
+		s.rotateLocked()
+	}
+	if s.file == nil {
+		return
+	}
+	if _, err := s.file.Write(data); err != nil {
+		log.Printf(`{"level":"warn","msg":"usage log write failed","error":%q}`, err.Error())
+		return
+	}
+	s.fileSize += int64(len(data))
+}
+
+func (s *Store) rotateLocked() {
+	if s.file == nil {
+		return
+	}
+	_ = s.file.Sync()
+	_ = s.file.Close()
+	_ = os.Remove(s.path + ".1")
+	_ = os.Rename(s.path, s.path+".1")
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		s.file = nil
+		log.Printf(`{"level":"warn","msg":"usage log rotate failed","error":%q}`, err.Error())
+		return
+	}
+	s.file = f
+	s.fileSize = 0
 }
 
 // Query 返回按时间倒序排列的日志，以及过滤后的总数。
@@ -487,9 +675,18 @@ func (s *Store) Get(id string) (Entry, bool) {
 
 func (s *Store) Clear() int {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	n := len(s.entries)
 	s.entries = nil
+	s.mu.Unlock()
+
+	s.fileMu.Lock()
+	sink := s.sink
+	s.fileMu.Unlock()
+	if sink != nil {
+		if err := sink.Clear(); err != nil {
+			log.Printf(`{"level":"warn","msg":"usage log clear failed","error":%q}`, err.Error())
+		}
+	}
 	return n
 }
 

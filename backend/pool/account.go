@@ -54,6 +54,19 @@ type RawAccount struct {
 	MachineID    string        `json:"machineId"`
 	ProxyURL     string        `json:"proxy_url,omitempty"`
 	UsageData    *RawUsageData `json:"usageData,omitempty"`
+
+	// 运行时状态，持久化后重启可恢复（冷却、禁用、统计）。
+	Status           string `json:"status,omitempty"`
+	ManualDisabled   bool   `json:"manual_disabled,omitempty"`
+	ConsecutiveFails int32  `json:"consecutive_fails,omitempty"`
+	CoolingUntil     int64  `json:"cooling_until,omitempty"`
+	TotalRequests    int64  `json:"total_requests,omitempty"`
+	TotalSuccesses   int64  `json:"total_successes,omitempty"`
+	TotalFails       int64  `json:"total_fails,omitempty"`
+	Retries          int64  `json:"retries,omitempty"`
+	TotalLatencyMs   int64  `json:"total_latency_ms,omitempty"`
+	LastError        string `json:"last_error,omitempty"`
+	LastLatencyMs    int64  `json:"last_latency_ms,omitempty"`
 }
 
 // Account holds runtime state for one Kiro account.
@@ -105,6 +118,7 @@ type Account struct {
 	totalFails     int64
 	retries        int64
 	totalLatencyMs int64
+	lastLatencyMs  int64
 
 	lastError string // guarded by mu
 }
@@ -163,6 +177,30 @@ func NewAccount(raw RawAccount, kiroVersion string) (*Account, error) {
 	a.Client = kiro.NewClient(raw.MachineID, kiroVersion, raw.Region, raw.ProxyURL)
 	a.Client.SetAccessToken(raw.AccessToken)
 	a.ProxyURL = raw.ProxyURL
+
+	// 恢复重启前的运行时状态。
+	if raw.ManualDisabled {
+		atomic.StoreInt32(&a.manualDisabled, 1)
+		atomic.StoreInt32(&a.status, int32(StatusDisabled))
+	} else if raw.Status == "disabled" {
+		atomic.StoreInt32(&a.status, int32(StatusDisabled))
+	} else if raw.Status == "cooling" {
+		if raw.CoolingUntil > time.Now().UnixNano() {
+			atomic.StoreInt32(&a.status, int32(StatusCooling))
+			atomic.StoreInt64(&a.coolingUntil, raw.CoolingUntil)
+		}
+	}
+	atomic.StoreInt32(&a.consecutiveFails, raw.ConsecutiveFails)
+	atomic.StoreInt64(&a.totalRequests, raw.TotalRequests)
+	atomic.StoreInt64(&a.totalSuccesses, raw.TotalSuccesses)
+	atomic.StoreInt64(&a.totalFails, raw.TotalFails)
+	atomic.StoreInt64(&a.retries, raw.Retries)
+	atomic.StoreInt64(&a.totalLatencyMs, raw.TotalLatencyMs)
+	a.lastError = raw.LastError
+	a.lastLatencyMs = raw.LastLatencyMs
+	if raw.TotalRequests > 0 {
+		a.updateWeight()
+	}
 	return a, nil
 }
 
@@ -320,6 +358,7 @@ func (a *Account) RecordSuccess(latencyMs int64) {
 	atomic.AddInt64(&a.totalRequests, 1)
 	atomic.AddInt64(&a.totalSuccesses, 1)
 	atomic.AddInt64(&a.totalLatencyMs, latencyMs)
+	atomic.StoreInt64(&a.lastLatencyMs, latencyMs)
 	a.mu.Lock()
 	a.lastError = ""
 	a.mu.Unlock()

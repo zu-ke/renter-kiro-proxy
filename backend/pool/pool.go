@@ -5,18 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"math/rand"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"kiro-proxy/kiro"
+	"kiro-proxy/storage"
 	"kiro-proxy/usage"
 )
 
@@ -38,6 +37,10 @@ type Pool struct {
 	accounts      []*Account
 	kiroVersion   string
 	persistPath   string
+	kv            storage.KV
+	dirtyAccounts int32
+	dirtyStats    int32
+	dirtyEvents   int32
 	totalRequests int64
 	totalSuccess  int64
 	totalFailure  int64
@@ -59,6 +62,7 @@ func NewPool(kiroVersion string) *Pool {
 	p := &Pool{kiroVersion: kiroVersion, settings: DefaultSettings()}
 	go p.refreshLoop()
 	go p.rpmTicker()
+	go p.stateLoop()
 	return p
 }
 
@@ -68,38 +72,69 @@ func (p *Pool) Size() int {
 	return len(p.accounts)
 }
 
-func (p *Pool) LoadFile(path string) error {
-	p.persistPath = path
-	f, err := os.Open(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			// first run: nothing to load yet
-			return nil
-		}
-		return err
-	}
-	defer f.Close()
-	data, err := io.ReadAll(f)
-	if err != nil {
-		return err
+// SetKV 设置持久化后端（文件或 PostgreSQL）。
+func (p *Pool) SetKV(kv storage.KV) { p.kv = kv }
+
+// LoadState 从持久化后端加载账号、设置、事件与统计。
+func (p *Pool) LoadState() error {
+	if p.kv == nil {
+		return nil
 	}
 	var raws []RawAccount
-	if err := json.Unmarshal(data, &raws); err != nil {
-		return err
+	ok, err := p.kv.Load("accounts", &raws)
+	if err != nil {
+		return fmt.Errorf("load accounts: %w", err)
 	}
+	if ok {
+		p.loadRawAccounts(raws)
+	}
+	var st Settings
+	if ok, err = p.kv.Load("settings", &st); err != nil {
+		log.Printf(`{"level":"warn","msg":"load settings failed","err":%q}`, err.Error())
+	} else if ok {
+		p.settingsMu.Lock()
+		p.settings = normalizeSettings(st)
+		p.settingsMu.Unlock()
+	}
+	p.loadEvents()
+	p.loadStats()
+	return nil
+}
+
+func (p *Pool) loadRawAccounts(raws []RawAccount) {
 	var loaded int
 	for _, raw := range raws {
-		if _, err := p.AddAccount(raw); err != nil {
+		if _, err := p.addAccount(raw, false); err != nil {
 			log.Printf(`{"level":"warn","msg":"skip","email":%q,"err":%q}`, raw.Email, err.Error())
 			continue
 		}
 		loaded++
 	}
 	log.Printf(`{"level":"info","msg":"accounts loaded","count":%d}`, loaded)
+}
+
+// LoadFile 以 accounts 文件初始化文件后端并加载（兼容旧配置）。
+func (p *Pool) LoadFile(path string) error {
+	p.persistPath = path
+	if p.kv == nil && path != "" {
+		p.SetKV(storage.NewFileKV(map[string]string{"accounts": path}))
+	}
+	var raws []RawAccount
+	ok, err := p.kv.Load("accounts", &raws)
+	if err != nil {
+		return err
+	}
+	if ok {
+		p.loadRawAccounts(raws)
+	}
 	return nil
 }
 
 func (p *Pool) AddAccount(raw RawAccount) (string, error) {
+	return p.addAccount(raw, true)
+}
+
+func (p *Pool) addAccount(raw RawAccount, save bool) (string, error) {
 	acct, err := NewAccount(raw, p.kiroVersion)
 	if err != nil {
 		return "", err
@@ -113,7 +148,9 @@ func (p *Pool) AddAccount(raw RawAccount) (string, error) {
 	}
 	p.accounts = append(p.accounts, acct)
 	p.mu.Unlock()
-	p.persist()
+	if save {
+		p.persist()
+	}
 	return acct.ID, nil
 }
 
@@ -134,18 +171,14 @@ func (p *Pool) RemoveAccount(id string) bool {
 	return found
 }
 
-// persist writes the current account list back to persistPath so that
-// accounts added through the admin panel survive restarts.
-func (p *Pool) persist() {
-	path := p.persistPath
-	if path == "" {
-		return
-	}
+// snapshotRaw 在锁内复制账号及其运行时状态。
+func (p *Pool) snapshotRaw() []RawAccount {
 	p.mu.RLock()
+	defer p.mu.RUnlock()
 	raws := make([]RawAccount, 0, len(p.accounts))
 	for _, a := range p.accounts {
 		a.mu.RLock()
-		raws = append(raws, RawAccount{
+		raw := RawAccount{
 			ID:           a.ID,
 			Email:        a.Email,
 			AccessToken:  a.AccessToken,
@@ -160,19 +193,98 @@ func (p *Pool) persist() {
 			SSOSessionID: a.SSOSessionID,
 			ProxyURL:     a.ProxyURL,
 			UsageData:    a.Usage,
-		})
+			LastError:    a.lastError,
+		}
 		a.mu.RUnlock()
+		raw.Status = a.StatusString()
+		raw.ManualDisabled = atomic.LoadInt32(&a.manualDisabled) == 1
+		raw.ConsecutiveFails = atomic.LoadInt32(&a.consecutiveFails)
+		raw.CoolingUntil = atomic.LoadInt64(&a.coolingUntil)
+		raw.TotalRequests = atomic.LoadInt64(&a.totalRequests)
+		raw.TotalSuccesses = atomic.LoadInt64(&a.totalSuccesses)
+		raw.TotalFails = atomic.LoadInt64(&a.totalFails)
+		raw.Retries = atomic.LoadInt64(&a.retries)
+		raw.TotalLatencyMs = atomic.LoadInt64(&a.totalLatencyMs)
+		raw.LastLatencyMs = atomic.LoadInt64(&a.lastLatencyMs)
+		raws = append(raws, raw)
 	}
-	p.mu.RUnlock()
+	return raws
+}
 
-	data, err := json.MarshalIndent(raws, "", "  ")
-	if err != nil {
-		log.Printf(`{"level":"warn","msg":"persist marshal failed","err":%q}`, err.Error())
+// persist 立即写入账号列表（账号增删、禁用、额度刷新等管理操作）。
+func (p *Pool) persist() {
+	if p.kv == nil {
 		return
 	}
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		log.Printf(`{"level":"warn","msg":"persist write failed","err":%q}`, err.Error())
+	raws := p.snapshotRaw()
+	if err := p.kv.Save("accounts", raws); err != nil {
+		log.Printf(`{"level":"warn","msg":"persist accounts failed","err":%q}`, err.Error())
 	}
+}
+
+func (p *Pool) markAccountsDirty() { atomic.StoreInt32(&p.dirtyAccounts, 1) }
+func (p *Pool) markStatsDirty()    { atomic.StoreInt32(&p.dirtyStats, 1) }
+
+type persistedStats struct {
+	TotalRequests int64 `json:"total_requests"`
+	TotalSuccess  int64 `json:"total_success"`
+	TotalFailure  int64 `json:"total_failure"`
+	TotalRetries  int64 `json:"total_retries"`
+}
+
+func (p *Pool) persistStats() {
+	if p.kv == nil {
+		return
+	}
+	st := persistedStats{
+		TotalRequests: atomic.LoadInt64(&p.totalRequests),
+		TotalSuccess:  atomic.LoadInt64(&p.totalSuccess),
+		TotalFailure:  atomic.LoadInt64(&p.totalFailure),
+		TotalRetries:  atomic.LoadInt64(&p.totalRetries),
+	}
+	if err := p.kv.Save("stats", st); err != nil {
+		log.Printf(`{"level":"warn","msg":"persist stats failed","err":%q}`, err.Error())
+	}
+}
+
+func (p *Pool) loadStats() {
+	var st persistedStats
+	ok, err := p.kv.Load("stats", &st)
+	if err != nil || !ok {
+		return
+	}
+	atomic.StoreInt64(&p.totalRequests, st.TotalRequests)
+	atomic.StoreInt64(&p.totalSuccess, st.TotalSuccess)
+	atomic.StoreInt64(&p.totalFailure, st.TotalFailure)
+	atomic.StoreInt64(&p.totalRetries, st.TotalRetries)
+}
+
+// stateLoop 每 5 秒把脏状态刷入持久化后端，避免高频请求时反复全量写盘。
+func (p *Pool) stateLoop() {
+	tick := time.NewTicker(5 * time.Second)
+	defer tick.Stop()
+	for range tick.C {
+		p.FlushDirty()
+	}
+}
+
+func (p *Pool) FlushDirty() {
+	if atomic.SwapInt32(&p.dirtyAccounts, 0) == 1 {
+		p.persist()
+	}
+	if atomic.SwapInt32(&p.dirtyStats, 0) == 1 {
+		p.persistStats()
+	}
+	if atomic.SwapInt32(&p.dirtyEvents, 0) == 1 {
+		p.persistEvents()
+	}
+}
+
+// Flush 在进程退出前强制写入全部状态。
+func (p *Pool) Flush() {
+	p.persist()
+	p.persistStats()
+	p.persistEvents()
 }
 
 func (p *Pool) GetAccount(id string) (map[string]interface{}, bool) {
@@ -338,6 +450,8 @@ func (p *Pool) SendRequestTraced(ctx context.Context, payload []byte, trace *usa
 		if attempt > 0 {
 			acct.RecordRetry()
 			atomic.AddInt64(&p.totalRetries, 1)
+			p.markAccountsDirty()
+			p.markStatsDirty()
 		}
 		if acct.NeedsRefresh() {
 			if err := p.refreshAccountToken(acct); err != nil {
@@ -378,6 +492,8 @@ func (p *Pool) SendRequestTraced(ctx context.Context, payload []byte, trace *usa
 		atomic.AddInt64(&p.totalRequests, 1)
 		atomic.AddInt64(&p.totalSuccess, 1)
 		p.recordRPM()
+		p.markAccountsDirty()
+		p.markStatsDirty()
 		return resp, nil
 	}
 	atomic.AddInt64(&p.totalRequests, 1)
@@ -389,6 +505,8 @@ func (p *Pool) failAccount(acct *Account, reason string, cooldown time.Duration,
 	before := acct.StatusString()
 	acct.RecordFailure(reason, cooldown, disableAfter)
 	after := acct.StatusString()
+	p.markAccountsDirty()
+	p.markStatsDirty()
 	if after != before {
 		switch after {
 		case "cooling":
@@ -416,6 +534,7 @@ func (p *Pool) SetAccountEnabled(id string, enabled bool) error {
 		return fmt.Errorf("account %s not found", id)
 	}
 	target.SetEnabled(enabled)
+	p.persist()
 	return nil
 }
 
@@ -490,6 +609,7 @@ func (p *Pool) refreshAccountToken(a *Account) error {
 		return err
 	}
 	a.UpdateToken(newAccess, newRefresh, expiresIn)
+	p.persist()
 	return nil
 }
 

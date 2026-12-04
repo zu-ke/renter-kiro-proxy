@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"kiro-proxy/storage"
 )
 
 // APIKey 是面板创建的下游调用密钥。
@@ -30,26 +32,41 @@ type keyStore struct {
 	keys []*APIKey
 	idx  map[string]*APIKey
 	path string
+	kv   storage.KV
 }
 
 func newKeyStore(path string) *keyStore {
 	return &keyStore{idx: map[string]*APIKey{}, path: path}
 }
 
+func newKeyStoreKV(kv storage.KV) *keyStore {
+	return &keyStore{idx: map[string]*APIKey{}, kv: kv}
+}
+
 func (s *keyStore) load() error {
-	if s.path == "" {
-		return nil
-	}
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		if os.IsNotExist(err) {
+	var keys []*APIKey
+	if s.kv != nil {
+		ok, err := s.kv.Load("apikeys", &keys)
+		if err != nil {
+			return err
+		}
+		if !ok {
 			return nil
 		}
-		return err
-	}
-	var keys []*APIKey
-	if err := json.Unmarshal(data, &keys); err != nil {
-		return err
+	} else {
+		if s.path == "" {
+			return nil
+		}
+		data, err := os.ReadFile(s.path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return err
+		}
+		if err := json.Unmarshal(data, &keys); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -61,8 +78,11 @@ func (s *keyStore) load() error {
 	return nil
 }
 
-// persistLocked 写入磁盘，调用方需持有锁。
+// persistLocked 写入持久化后端，调用方需持有锁。
 func (s *keyStore) persistLocked() error {
+	if s.kv != nil {
+		return s.kv.Save("apikeys", s.keys)
+	}
 	if s.path == "" {
 		return nil
 	}

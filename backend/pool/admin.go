@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
-	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"kiro-proxy/kiro"
+	"kiro-proxy/storage"
 )
 
 // Settings 是全局调度参数，管理员可在面板调整。
@@ -42,24 +44,24 @@ type DiagStep struct {
 
 const maxEventBuffer = 300
 
-// LoadSettings 读取设置文件（不存在时使用默认值）。
+// LoadSettings 从持久化后端读取设置（不存在时使用默认值）。
 func (p *Pool) LoadSettings(path string) error {
 	p.settingsMu.Lock()
 	p.settingsPath = path
 	p.settingsMu.Unlock()
-	if path == "" {
+	if p.kv == nil && path != "" {
+		p.SetKV(storage.NewFileKV(map[string]string{"settings": path}))
+	}
+	if p.kv == nil {
 		return nil
 	}
-	data, err := os.ReadFile(path)
+	var s Settings
+	ok, err := p.kv.Load("settings", &s)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
 		return err
 	}
-	var s Settings
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
+	if !ok {
+		return nil
 	}
 	p.settingsMu.Lock()
 	p.settings = normalizeSettings(s)
@@ -93,11 +95,10 @@ func (p *Pool) UpdateSettings(s Settings) Settings {
 	s = normalizeSettings(s)
 	p.settingsMu.Lock()
 	p.settings = s
-	path := p.settingsPath
 	p.settingsMu.Unlock()
-	if path != "" {
-		if data, err := json.MarshalIndent(s, "", "  "); err == nil {
-			_ = os.WriteFile(path, data, 0600)
+	if p.kv != nil {
+		if err := p.kv.Save("settings", s); err != nil {
+			log.Printf(`{"level":"warn","msg":"persist settings failed","err":%q}`, err.Error())
 		}
 	}
 	p.addEvent("info", "admin", "", fmt.Sprintf("更新调度设置：重试 %d 次、冷却 %d 分钟、连续失败 %d 次自动禁用", s.MaxRetries, s.CooldownMinutes, s.DisableAfterFails))
@@ -107,10 +108,45 @@ func (p *Pool) UpdateSettings(s Settings) Settings {
 // addEvent 记录一条运行事件（保留最近 maxEventBuffer 条）。
 func (p *Pool) addEvent(level, typ, account, message string) {
 	p.evMu.Lock()
-	defer p.evMu.Unlock()
 	p.events = append(p.events, Event{Time: time.Now(), Level: level, Type: typ, Account: account, Message: message})
 	if len(p.events) > maxEventBuffer {
 		p.events = p.events[len(p.events)-maxEventBuffer:]
+	}
+	p.evMu.Unlock()
+	atomic.StoreInt32(&p.dirtyEvents, 1)
+}
+
+func (p *Pool) loadEvents() {
+	if p.kv == nil {
+		return
+	}
+	var evs []Event
+	ok, err := p.kv.Load("events", &evs)
+	if err != nil {
+		log.Printf(`{"level":"warn","msg":"load events failed","err":%q}`, err.Error())
+		return
+	}
+	if !ok {
+		return
+	}
+	if len(evs) > maxEventBuffer {
+		evs = evs[len(evs)-maxEventBuffer:]
+	}
+	p.evMu.Lock()
+	p.events = evs
+	p.evMu.Unlock()
+}
+
+func (p *Pool) persistEvents() {
+	if p.kv == nil {
+		return
+	}
+	p.evMu.Lock()
+	evs := make([]Event, len(p.events))
+	copy(evs, p.events)
+	p.evMu.Unlock()
+	if err := p.kv.Save("events", evs); err != nil {
+		log.Printf(`{"level":"warn","msg":"persist events failed","err":%q}`, err.Error())
 	}
 }
 

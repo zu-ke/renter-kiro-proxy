@@ -2,17 +2,19 @@
 
 ![Build and Push Docker Image](https://github.com/zu-ke/kiro-proxy/actions/workflows/docker.yml/badge.svg)
 
-多 Kiro 账号聚合代理，兼容 Anthropic Messages API，Go 后端 + React 管理面板，Docker 单容器部署。
+多 Kiro 账号聚合代理，兼容 Anthropic / OpenAI / Gemini 协议，Go 后端 + React 管理面板，Docker Compose 部署（内置 PostgreSQL 持久化）。
 
 ## 快速开始
 
 ### 方式一：使用预构建镜像（推荐）
 
 ```bash
-cp .env.example .env        # 填入 PROXY_API_KEY
+cp .env.example .env        # 填入 PROXY_API_KEY 和 POSTGRES_PASSWORD
 docker compose pull
 docker compose up -d
 ```
+
+首次启动会同时拉起 PostgreSQL，自动建表，并把已有 `data/*.json` 导入数据库。
 
 镜像：`zukedog/kiro-proxy:latest`（linux/amd64）。每次推送到 `main` 由 GitHub Actions 自动构建发布，也提供 `sha-<commit>` 与版本标签。
 
@@ -134,7 +136,8 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 - 字段：时间、协议、模型、账号 ID/邮箱、流式与否、HTTP 状态、输入/输出 token、首字耗时、正文耗时、总耗时、输出速度、credits、请求体、响应体、错误、每次账号尝试（状态码、是否重试、耗时、错误）
 - 重试分类：`retry_codes` 为触发重试的状态码，`no_retry_codes` 为不重试的状态码（400/404/422）
 - 搜索：`q` 同时匹配模型、账号、错误和请求/响应体；`errors` 支持逗号分隔的多个关键字模糊匹配
-- 日志保存在内存环形缓冲区（默认 2000 条，`LOG_LIMIT`），重启清空；请求/响应体默认各截断到 16 KB（`LOG_BODY_LIMIT`）
+- 日志持久化：配置 PostgreSQL 时写入 `kiro_usage_logs` 表（批量异步，重启/换容器不丢）；未配置时追加写入 `LOG_FILE`（JSONL，超过 `LOG_MAX_MB` 轮转一份 `.1`）
+- 内存中保留最近 `LOG_LIMIT` 条用于面板查询（默认 2000），请求/响应体默认各截断到 16 KB（`LOG_BODY_LIMIT`）
 
 **Token 统计说明**：Kiro 上游对部分账号只返回 `stopReason` 和 credits，不返回 tokenUsage。此时输入/输出 token 为本地估算（ASCII 约 4 字符/token，非 ASCII 约 1 字符/token），响应中 `tokens_estimated` 会标记为 `true`；如果上游返回真实 token，则优先使用真实值。
 
@@ -149,12 +152,12 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 | 密钥 | 用途 | 存储位置 |
 |------|------|----------|
 | `PROXY_API_KEY` | 登录管理面板、访问 `/api/*` 管理接口 | `.env` |
-| 面板创建的 API 密钥 | 客户端调用 `/v1/*`（Anthropic / OpenAI / Gemini） | `data/apikeys.json` |
+| 面板创建的 API 密钥 | 客户端调用 `/v1/*`（Anthropic / OpenAI / Gemini） | PostgreSQL `kiro_kv` 或 `data/apikeys.json` |
 
 - 在面板「API 密钥」页新建或删除下游密钥；创建时可选填自定义值，便于迁移已有密钥
 - 下游密钥只能访问 `/v1/*`，访问 `/api/*` 会返回 401，无法操作账号池
 - 删除密钥后立即失效；`PROXY_API_KEY` 也可直接调用 `/v1/*`（兼容旧用法）
-- 密钥以明文保存在服务端 `data/apikeys.json`（权限 0600），请与账号数据一并妥善备份
+- 密钥以明文保存在服务端（PostgreSQL `kiro_kv` 表，或文件后端 `data/apikeys.json`），请与账号数据一并妥善备份
 
 ## 多账号调度
 
@@ -164,8 +167,8 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 - 连续失败 3 次 → 冷却（默认 5 分钟，可配）；连续失败达到阈值（默认 6 次）→ 自动禁用（可设为 0 关闭），需手动启用
 - 每账号可单独配置 HTTP/HTTPS/SOCKS5 代理
 - 令牌过期前 5 分钟自动刷新（AWS SSO OIDC `oidc.{region}.amazonaws.com`）
-- 账号变更（导入/删除/额度/代理）持久化到 `data/accounts.json`，重启自动加载
-- 模型白名单持久化到 `data/models.json`；调度设置持久化到 `data/settings.json`
+- 账号、模型白名单、调度设置、API 密钥、运行事件、累计统计均持久化；重启后恢复账号状态（手动禁用、冷却截止时间、成功/失败/重试计数、最近错误）
+- 配置 `DATABASE_URL` 时写入 PostgreSQL；否则写入 `data/*.json`（原子写入：临时文件 + fsync + rename）
 
 ## 额度与诊断
 
@@ -176,20 +179,50 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 ## 防封号措施
 
 - 每账号独立 HTTP 客户端，模拟 kiro-cli 2.10.0 的 User-Agent 与 SDK 请求头
-- 请求带 50–200ms 随机抖动
+- 请求仅带 0–15ms 微小抖动；连接池按账号复用（HTTP/2、每主机 64 个空闲连接），避免每次请求重建 TLS
 - 上游协议对齐 kiro-cli：`runtime.{region}.kiro.dev`、`x-amz-json-1.0`、`X-Amz-Target: AmazonCodeWhispererStreamingService.GenerateAssistantResponse`
 - 工具 Schema 按 Kiro 要求清洗（移除 additionalProperties、$ref、format 等不支持关键字）
+
+## 持久化存储
+
+系统支持两种后端，由 `DATABASE_URL` 自动选择：
+
+| 后端 | 启用条件 | 存储内容 | 特点 |
+|------|----------|----------|------|
+| PostgreSQL（推荐） | 设置 `DATABASE_URL` | 账号/设置/密钥/模型白名单/事件/统计 → `kiro_kv`；使用日志 → `kiro_usage_logs` | 并发写入、事务安全、日志批量异步插入、按时间索引查询、可跨容器/跨主机复用 |
+| 文件 | 未设置 `DATABASE_URL` | `data/accounts.json`、`settings.json`、`apikeys.json`、`models.json`、`events.json`、`stats.json`、`usage.jsonl` | 零依赖，适合单机小流量；全量 JSON 重写，写放大明显 |
+
+- 启动时自动建表（`CREATE TABLE IF NOT EXISTS`），无需手动执行 SQL
+- 首次从文件后端切换到 PostgreSQL 时，会自动把已有 JSON 文件导入数据库（已存在的 key 不覆盖）
+- 账号运行状态每 5 秒脏检查刷盘，进程退出时强制 flush；使用日志批量插入（500 条/批或 400ms）
+- 使用日志默认保留 `USAGE_RETENTION_DAYS=30` 天，每小时检查清理
+- 备份：PostgreSQL 用 `pg_dump`；文件后端备份整个 `data/` 目录
+
+`docker-compose.yml` 已内置 `postgres:17-alpine` 服务（数据在 `./pgdata`，不对外暴露端口）。生产环境请修改 `.env` 中的 `POSTGRES_PASSWORD`：
+
+```bash
+POSTGRES_PASSWORD=换成强密码
+```
+
+如果使用外部 PostgreSQL，删除 compose 里的 `postgres` 服务，并把 `DATABASE_URL` 指向外部实例即可。密码中若含 `@ : / ? #` 等字符，需要做 URL 编码。
 
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
 |------|--------|------|
-| `PROXY_API_KEY` | — | **必填**，客户端访问密钥 |
+| `PROXY_API_KEY` | — | **必填**，管理面板/管理接口密钥；也可直接调用 `/v1/*` |
 | `PORT` | `8080` | 监听端口 |
 | `ACCOUNTS_FILE` | `/app/data/accounts.json` | 账号持久化文件 |
 | `MODELS_FILE` | `/app/data/models.json` | 模型白名单文件 |
 | `APIKEYS_FILE` | `/app/data/apikeys.json` | 下游 API 密钥文件 |
-| `LOG_LIMIT` | `2000` | 内存中保留的日志条数（环形缓冲，重启清空） |
+| `DATABASE_URL` | — | PostgreSQL DSN；设置后所有数据写入 PG，留空使用文件 |
+| `DB_MAX_CONNS` | `20` | PostgreSQL 连接池上限 |
+| `USAGE_RETENTION_DAYS` | `30` | PG 中使用日志保留天数 |
+| `LOG_FILE` | `/app/data/usage.jsonl` | 文件后端的 JSONL 日志路径 |
+| `LOG_MAX_MB` | `256` | JSONL 日志轮转阈值（MB） |
+| `EVENTS_FILE` | `/app/data/events.json` | 文件后端的事件文件 |
+| `STATS_FILE` | `/app/data/stats.json` | 文件后端的累计统计文件 |
+| `LOG_LIMIT` | `2000` | 内存中保留的日志条数（用于面板查询） |
 | `LOG_BODY_LIMIT` | `16384` | 每条日志保存的请求/响应体上限（字节） |
 | `LOG_LEVEL` | `info` | debug/info/warn/error |
 | `STATIC_DIR` | `/app/static` | 前端静态文件目录 |
@@ -205,6 +238,7 @@ kiro-proxy/
 │   ├── kiro/          # Kiro 协议：客户端、认证、转换、事件流、模型目录
 │   ├── api/           # 路由、代理、管理接口、模型白名单
 │   ├── middleware/    # API Key 认证
+│   ├── storage/       # 文件/PostgreSQL 持久化、原子写入、日志批量写入
 │   └── Dockerfile
 ├── frontend/          # React 管理面板（Apple HIG 风格）
 ├── data/              # 持久化数据（volume）

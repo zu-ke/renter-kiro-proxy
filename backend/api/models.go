@@ -9,52 +9,73 @@ import (
 	"time"
 
 	"kiro-proxy/kiro"
+	"kiro-proxy/storage"
 )
 
 const catalogTTL = 10 * time.Minute
 
 // modelStore 缓存 Kiro 实时模型目录，并保存下游可用的模型白名单。
 type modelStore struct {
-	mu        sync.Mutex
-	file      string
-	catalog   []kiro.CatalogModel
-	fetchedAt time.Time
+	mu         sync.Mutex
+	file       string
+	kv         storage.KV
+	catalog    []kiro.CatalogModel
+	fetchedAt  time.Time
 	restricted bool
-	enabled   map[string]bool // Kiro SKU -> enabled（restricted 时生效）
-	lastErr   string
+	enabled    map[string]bool // Kiro SKU -> enabled（restricted 时生效）
+	lastErr    string
+}
+
+type modelPrefs struct {
+	Restricted bool     `json:"restricted"`
+	Enabled    []string `json:"enabled"`
 }
 
 func newModelStore(file string) *modelStore {
 	s := &modelStore{file: file, enabled: map[string]bool{}}
 	if file != "" {
 		if data, err := os.ReadFile(file); err == nil {
-			var st struct {
-				Restricted bool     `json:"restricted"`
-				Enabled    []string `json:"enabled"`
-			}
+			var st modelPrefs
 			if json.Unmarshal(data, &st) == nil {
-				s.restricted = st.Restricted
-				for _, id := range st.Enabled {
-					s.enabled[id] = true
-				}
+				s.applyPrefs(st)
 			}
 		}
 	}
 	return s
 }
 
-func (s *modelStore) saveLocked() {
-	if s.file == "" {
-		return
+func newModelStoreKV(kv storage.KV) *modelStore {
+	s := &modelStore{kv: kv, enabled: map[string]bool{}}
+	if kv != nil {
+		var st modelPrefs
+		if ok, err := kv.Load("models", &st); err == nil && ok {
+			s.applyPrefs(st)
+		}
 	}
+	return s
+}
+
+func (s *modelStore) applyPrefs(st modelPrefs) {
+	s.restricted = st.Restricted
+	for _, id := range st.Enabled {
+		s.enabled[id] = true
+	}
+}
+
+func (s *modelStore) saveLocked() {
 	ids := make([]string, 0, len(s.enabled))
 	for id := range s.enabled {
 		ids = append(ids, id)
 	}
-	data, _ := json.MarshalIndent(map[string]interface{}{
-		"restricted": s.restricted,
-		"enabled":    ids,
-	}, "", "  ")
+	st := modelPrefs{Restricted: s.restricted, Enabled: ids}
+	if s.kv != nil {
+		_ = s.kv.Save("models", st)
+		return
+	}
+	if s.file == "" {
+		return
+	}
+	data, _ := json.MarshalIndent(st, "", "  ")
 	_ = os.WriteFile(s.file, data, 0600)
 }
 
