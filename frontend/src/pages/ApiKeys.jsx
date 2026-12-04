@@ -1,103 +1,123 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../components/Icons.jsx';
+import { apiRequest, errorMessage } from '../lib/api.js';
 import { copyText } from '../lib/clipboard.js';
-
-const STORAGE_KEY = 'kiro_local_api_keys';
-
-function loadKeys() {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveKeys(keys) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(keys));
-  } catch {
-    /* 隐私模式下写入失败时保留本次会话内存状态 */
-  }
-}
-
-function uid() {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `key_${Date.now()}_${Math.random().toString(16).slice(2)}`;
-}
-
-function generateKey() {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  const hex = Array.from(bytes)
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
-  return `kp_${hex}`;
-}
 
 function maskKey(key) {
   if (!key) return '—';
-  if (key.length <= 10) return key;
+  if (key.length <= 14) return `${key.slice(0, 4)}••••`;
   return `${key.slice(0, 7)}••••••••••••${key.slice(-4)}`;
 }
 
-function formatDate(value) {
+function formatTime(value) {
   if (!value) return '—';
   const d = new Date(value);
-  return Number.isNaN(d.getTime())
-    ? '—'
-    : d.toLocaleDateString('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' });
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
-export function ApiKeys() {
-  const [keys, setKeys] = useState(loadKeys);
+export function ApiKeys({ apiKey }) {
+  const [keys, setKeys] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
+  const [customKey, setCustomKey] = useState('');
   const [formError, setFormError] = useState('');
+  const [busy, setBusy] = useState(false);
   const [revealed, setRevealed] = useState({});
   const [copiedId, setCopiedId] = useState(null);
   const [confirmId, setConfirmId] = useState(null);
-  const [notice, setNotice] = useState('');
   const timerRef = useRef(null);
 
-  useEffect(
-    () => () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    },
-    []
-  );
+  const load = useCallback(async () => {
+    if (!apiKey) return;
+    setLoading(true);
+    try {
+      const data = await apiRequest('/api/keys', { apiKey });
+      setKeys(Array.isArray(data?.keys) ? data.keys : []);
+      setError('');
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setLoading(false);
+    }
+  }, [apiKey]);
 
-  function handleCreate() {
+  useEffect(() => {
+    load();
+    return () => {
+      if (timerRef.current) clearTimeout(timerRef.current);
+    };
+  }, [load]);
+
+  async function handleCreate() {
     const name = newName.trim();
+    const custom = customKey.trim();
     if (!name) {
       setFormError('请先给密钥起一个名字，例如「Claude Code 本地开发」。');
       return;
     }
-    const entry = {
-      id: uid(),
-      name,
-      key: generateKey(),
-      createdAt: new Date().toISOString(),
-      lastUsed: null,
-    };
-    const next = [entry, ...keys];
-    setKeys(next);
-    saveKeys(next);
-    setRevealed((prev) => ({ ...prev, [entry.id]: true }));
-    setNewName('');
+    if (custom) {
+      if (custom.length < 16 || custom.length > 128) {
+        setFormError('自定义密钥长度需在 16–128 个字符之间。');
+        return;
+      }
+      if (/\s/.test(custom)) {
+        setFormError('自定义密钥不能包含空格或换行。');
+        return;
+      }
+    }
+
+    setBusy(true);
     setFormError('');
-    setCreating(false);
-    setNotice('密钥已创建。请复制并妥善保存；删除后无法恢复。');
+    try {
+      const result = await apiRequest('/api/keys', {
+        apiKey,
+        method: 'POST',
+        body: custom ? { name, key: custom } : { name },
+      });
+      if (result && result.success === false) {
+        setFormError(result.error || '创建失败。');
+        return;
+      }
+      await load();
+      if (result?.key?.id) {
+        setRevealed((prev) => ({ ...prev, [result.key.id]: true }));
+      }
+      setNotice('密钥已创建。复制后填入客户端；删除后立即失效。');
+      setNewName('');
+      setCustomKey('');
+      setCreating(false);
+    } catch (e) {
+      setFormError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function handleDelete(id) {
-    const next = keys.filter((k) => k.id !== id);
-    setKeys(next);
-    saveKeys(next);
-    setConfirmId(null);
-    setNotice('密钥已删除。使用该密钥的客户端会立即失去本地标识。');
+  async function handleDelete(id) {
+    setBusy(true);
+    try {
+      await apiRequest(`/api/keys/${encodeURIComponent(id)}`, {
+        apiKey,
+        method: 'DELETE',
+      });
+      setKeys((prev) => prev.filter((k) => k.id !== id));
+      setConfirmId(null);
+      setNotice('密钥已删除，使用该密钥的客户端会立即收到 401。');
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setBusy(false);
+    }
   }
 
   async function handleCopy(entry) {
@@ -121,7 +141,7 @@ export function ApiKeys() {
       <header className="page-header">
         <div className="page-heading">
           <h1 className="page-title">API 密钥</h1>
-          <p className="page-sub">本地生成并保存，用于区分不同的客户端</p>
+          <p className="page-sub">供客户端调用 /v1 接口；与面板登录密钥相互独立</p>
         </div>
         <div className="page-actions">
           <button
@@ -141,10 +161,18 @@ export function ApiKeys() {
       <div className="notice">
         <Icon name="info" size={16} />
         <p>
-          这些密钥保存在浏览器本地（localStorage），仅用于标识不同客户端；代理鉴权仍然使用登录时输入的{' '}
-          <strong>PROXY_API_KEY</strong>。
+          <strong>PROXY_API_KEY</strong>（环境变量）只用于登录本管理面板；这里创建的密钥保存在服务端{' '}
+          <span className="mono">data/apikeys.json</span>，用于 Anthropic / OpenAI / Gemini
+          客户端调用。密钥可随时删除，删除后立即失效。
         </p>
       </div>
+
+      {error ? (
+        <div className="result-strip result-strip-err" role="alert">
+          <Icon name="alert" size={15} />
+          <span>{error}</span>
+        </div>
+      ) : null}
 
       {notice ? (
         <div className="result-strip result-strip-ok" role="status">
@@ -169,67 +197,102 @@ export function ApiKeys() {
             <label className="field-label" htmlFor="key-name">
               密钥名称
             </label>
-            <div className="input-with-action">
-              <input
-                id="key-name"
-                className="input"
-                value={newName}
-                onChange={(e) => {
-                  setNewName(e.target.value);
-                  if (formError) setFormError('');
-                }}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') handleCreate();
-                  if (e.key === 'Escape') {
-                    setCreating(false);
-                    setNewName('');
-                    setFormError('');
-                  }
-                }}
-                placeholder="例如：Claude Code 本地开发"
-                autoFocus
-                aria-invalid={formError ? 'true' : undefined}
-                aria-describedby={formError ? 'key-name-error' : 'key-name-hint'}
-              />
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={handleCreate}
-                disabled={!newName.trim()}
-              >
-                创建
-              </button>
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => {
+            <input
+              id="key-name"
+              className="input"
+              value={newName}
+              onChange={(e) => {
+                setNewName(e.target.value);
+                if (formError) setFormError('');
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleCreate();
+                if (e.key === 'Escape') {
                   setCreating(false);
                   setNewName('');
+                  setCustomKey('');
                   setFormError('');
-                }}
-              >
-                取消
-              </button>
-            </div>
+                }
+              }}
+              placeholder="例如：Claude Code 本地开发"
+              autoFocus
+              aria-invalid={formError ? 'true' : undefined}
+              aria-describedby={formError ? 'key-name-error' : 'key-name-hint'}
+            />
             <p className="field-hint" id="key-name-hint">
-              名称只用于本地识别，可以随时删除后重建。
+              名称仅用于区分客户端，可以随时删除后重建。
             </p>
-            {formError ? (
-              <p className="feedback feedback-err" id="key-name-error" role="alert">
-                {formError}
-              </p>
-            ) : null}
+          </div>
+
+          <div className="field" style={{ marginTop: 12 }}>
+            <label className="field-label" htmlFor="key-custom">
+              自定义密钥（可选）
+            </label>
+            <input
+              id="key-custom"
+              className="input font-mono"
+              value={customKey}
+              onChange={(e) => {
+                setCustomKey(e.target.value);
+                if (formError) setFormError('');
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') handleCreate();
+              }}
+              placeholder="留空自动生成 kp_ 开头的随机密钥"
+              autoComplete="off"
+            />
+            <p className="field-hint">
+              想把已有密钥（例如之前填在分发面板里的值）迁移过来，可直接粘贴；长度 16–128，不能含空格。
+            </p>
+          </div>
+
+          {formError ? (
+            <p className="feedback feedback-err" id="key-name-error" role="alert">
+              {formError}
+            </p>
+          ) : null}
+
+          <div style={{ display: 'flex', gap: 8, marginTop: 14 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleCreate}
+              disabled={busy || !newName.trim()}
+              aria-busy={busy}
+            >
+              {busy ? <span className="spinner" /> : <Icon name="check" size={14} />}
+              {busy ? '正在创建…' : '创建密钥'}
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => {
+                setCreating(false);
+                setNewName('');
+                setCustomKey('');
+                setFormError('');
+              }}
+            >
+              取消
+            </button>
           </div>
         </div>
       ) : null}
 
-      {keys.length === 0 && !creating ? (
+      {loading ? (
+        <div className="card" style={{ padding: 16, display: 'flex', flexDirection: 'column', gap: 10 }}>
+          {[0, 1, 2].map((i) => (
+            <div key={i} className="skeleton" style={{ height: 64 }} />
+          ))}
+        </div>
+      ) : keys.length === 0 && !creating ? (
         <div className="card empty">
           <span className="empty-icon">
             <Icon name="key" size={20} />
           </span>
           <p className="empty-title">还没有 API 密钥</p>
-          <p className="empty-text">创建一个本地密钥，用于区分不同的客户端应用。</p>
+          <p className="empty-text">创建一个密钥，供 Claude Code、OpenAI SDK 或 Gemini 客户端调用。</p>
           <button
             type="button"
             className="btn btn-primary btn-sm"
@@ -250,8 +313,8 @@ export function ApiKeys() {
                     <h2 className="key-name">{entry.name}</h2>
                     <p className="key-value">{isRevealed ? entry.key : maskKey(entry.key)}</p>
                     <p className="key-meta">
-                      {formatDate(entry.createdAt)} 创建
-                      {entry.lastUsed ? ` · 最后使用 ${formatDate(entry.lastUsed)}` : ''}
+                      {formatTime(entry.created_at)} 创建 · 已调用 {entry.requests || 0} 次
+                      {entry.last_used_at ? ` · 最近使用 ${formatTime(entry.last_used_at)}` : ''}
                     </p>
                   </div>
                   <div className="key-actions">
@@ -289,13 +352,14 @@ export function ApiKeys() {
                 {confirmId === entry.id ? (
                   <div className="inline-confirm" role="group" aria-label="确认删除密钥">
                     <span className="inline-confirm-msg">
-                      删除后无法恢复，使用该密钥的客户端会失去本地标识。
+                      删除后无法恢复，使用该密钥的客户端会立即收到 401。
                     </span>
                     <div className="inline-confirm-actions">
                       <button
                         type="button"
                         className="btn btn-sm btn-danger-solid"
                         onClick={() => handleDelete(entry.id)}
+                        disabled={busy}
                       >
                         确认删除
                       </button>

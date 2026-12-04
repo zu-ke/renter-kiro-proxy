@@ -13,6 +13,7 @@ services:
       PROXY_API_KEY: ${PROXY_API_KEY}
       PORT: "8080"
       ACCOUNTS_FILE: ${ACCOUNTS_FILE:-/app/data/accounts.json}
+      APIKEYS_FILE: ${APIKEYS_FILE:-/app/data/apikeys.json}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       STATIC_DIR: "/app/static"
       KIRO_VERSION: ${KIRO_VERSION:-1.0.0}

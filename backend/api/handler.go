@@ -19,10 +19,19 @@ type Server struct {
 	cfg   *config.Config
 	pool  *pool.Pool
 	store *modelStore
+	keys  *keyStore
 }
 
 func NewServer(cfg *config.Config, p *pool.Pool) *Server {
-	s := &Server{cfg: cfg, pool: p, store: newModelStore(cfg.ModelsFile)}
+	s := &Server{
+		cfg:   cfg,
+		pool:  p,
+		store: newModelStore(cfg.ModelsFile),
+		keys:  newKeyStore(cfg.APIKeysFile),
+	}
+	if err := s.keys.load(); err != nil {
+		log.Printf(`{"level":"warn","msg":"apikeys load failed","err":%q}`, err.Error())
+	}
 	// 启动时后台预热模型目录，避免 /v1/models 首次返回兜底列表
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -36,28 +45,31 @@ func NewServer(cfg *config.Config, p *pool.Pool) *Server {
 func (s *Server) NewRouter() http.Handler {
 	mux := http.NewServeMux()
 
-	auth := middleware.APIKeyAuth(s.cfg.ProxyAPIKey)
+	adminAuth := middleware.APIKeyAuth(s.cfg.ProxyAPIKey)
+	clientAuth := middleware.ClientAuth(s.cfg.ProxyAPIKey, s.keys.validate)
 
 	// Anthropic-compatible endpoints
-	mux.Handle("/v1/messages", auth(http.HandlerFunc(s.handleMessages)))
-	mux.Handle("/v1/messages/count_tokens", auth(http.HandlerFunc(s.handleCountTokens)))
-	mux.Handle("/v1/models", auth(http.HandlerFunc(s.handleModels)))
+	mux.Handle("/v1/messages", clientAuth(http.HandlerFunc(s.handleMessages)))
+	mux.Handle("/v1/messages/count_tokens", clientAuth(http.HandlerFunc(s.handleCountTokens)))
+	mux.Handle("/v1/models", clientAuth(http.HandlerFunc(s.handleModels)))
 
 	// OpenAI-compatible endpoints
-	mux.Handle("/v1/chat/completions", auth(http.HandlerFunc(s.handleChatCompletions)))
+	mux.Handle("/v1/chat/completions", clientAuth(http.HandlerFunc(s.handleChatCompletions)))
 
 	// Gemini-compatible endpoints
-	mux.Handle("/v1beta/models", auth(http.HandlerFunc(s.handleGemini)))
-	mux.Handle("/v1beta/models/", auth(http.HandlerFunc(s.handleGemini)))
+	mux.Handle("/v1beta/models", clientAuth(http.HandlerFunc(s.handleGemini)))
+	mux.Handle("/v1beta/models/", clientAuth(http.HandlerFunc(s.handleGemini)))
 
-	// Admin endpoints (API key required)
-	mux.Handle("/api/accounts", auth(http.HandlerFunc(s.handleAccounts)))
-	mux.Handle("/api/accounts/", auth(http.HandlerFunc(s.handleAccountByID)))
-	mux.Handle("/api/stats", auth(http.HandlerFunc(s.handleStats)))
-	mux.Handle("/api/models", auth(http.HandlerFunc(s.handleModelsAdmin)))
-	mux.Handle("/api/models/refresh", auth(http.HandlerFunc(s.handleModelsRefresh)))
-	mux.Handle("/api/settings", auth(http.HandlerFunc(s.handleSettings)))
-	mux.Handle("/api/events", auth(http.HandlerFunc(s.handleEvents)))
+	// Admin endpoints: only PROXY_API_KEY can access these.
+	mux.Handle("/api/accounts", adminAuth(http.HandlerFunc(s.handleAccounts)))
+	mux.Handle("/api/accounts/", adminAuth(http.HandlerFunc(s.handleAccountByID)))
+	mux.Handle("/api/stats", adminAuth(http.HandlerFunc(s.handleStats)))
+	mux.Handle("/api/models", adminAuth(http.HandlerFunc(s.handleModelsAdmin)))
+	mux.Handle("/api/models/refresh", adminAuth(http.HandlerFunc(s.handleModelsRefresh)))
+	mux.Handle("/api/settings", adminAuth(http.HandlerFunc(s.handleSettings)))
+	mux.Handle("/api/events", adminAuth(http.HandlerFunc(s.handleEvents)))
+	mux.Handle("/api/keys", adminAuth(http.HandlerFunc(s.handleAPIKeys)))
+	mux.Handle("/api/keys/", adminAuth(http.HandlerFunc(s.handleAPIKeyByID)))
 
 	// Health check (unauthenticated)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {

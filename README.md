@@ -62,6 +62,9 @@ export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
 | `POST /v1beta/models/{model}:generateContent` | Gemini 生成 |
 | `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` | Gemini 流式生成 |
 | `POST /v1beta/models/{model}:countTokens` | Gemini token 估算 |
+| `GET /api/keys` | 下游 API 密钥列表 |
+| `POST /api/keys` | 创建下游密钥 `{"name":"…","key":"可选自定义值"}` |
+| `DELETE /api/keys/:id` | 删除下游密钥（立即失效） |
 | `GET /api/stats` | 全局统计（含 totalRetries） |
 | `GET /api/accounts` | 账号列表（脱敏，含额度/失败/重试） |
 | `POST /api/accounts` | 导入账号（对象或数组） |
@@ -108,6 +111,18 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 
 说明：上游 Kiro 只有 Claude 系列模型，OpenAI/Gemini 支持是协议适配层；图片输入、embeddings、音频/视频生成暂不支持，会返回明确的 400/501 错误。
 
+## 密钥体系
+
+| 密钥 | 用途 | 存储位置 |
+|------|------|----------|
+| `PROXY_API_KEY` | 登录管理面板、访问 `/api/*` 管理接口 | `.env` |
+| 面板创建的 API 密钥 | 客户端调用 `/v1/*`（Anthropic / OpenAI / Gemini） | `data/apikeys.json` |
+
+- 在面板「API 密钥」页新建或删除下游密钥；创建时可选填自定义值，便于迁移已有密钥
+- 下游密钥只能访问 `/v1/*`，访问 `/api/*` 会返回 401，无法操作账号池
+- 删除密钥后立即失效；`PROXY_API_KEY` 也可直接调用 `/v1/*`（兼容旧用法）
+- 密钥以明文保存在服务端 `data/apikeys.json`（权限 0600），请与账号数据一并妥善备份
+
 ## 多账号调度
 
 - 加权随机选择（按成功率动态调整权重）
@@ -140,6 +155,7 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 | `PORT` | `8080` | 监听端口 |
 | `ACCOUNTS_FILE` | `/app/data/accounts.json` | 账号持久化文件 |
 | `MODELS_FILE` | `/app/data/models.json` | 模型白名单文件 |
+| `APIKEYS_FILE` | `/app/data/apikeys.json` | 下游 API 密钥文件 |
 | `LOG_LEVEL` | `info` | debug/info/warn/error |
 | `STATIC_DIR` | `/app/static` | 前端静态文件目录 |
 

@@ -12,6 +12,7 @@ type Config struct {
 	AccountsFile string
 	ModelsFile   string
 	SettingsFile string
+	APIKeysFile  string
 	LogLevel     string
 	KiroVersion  string
 	StaticDir    string
@@ -24,6 +25,7 @@ func Load() *Config {
 		AccountsFile: os.Getenv("ACCOUNTS_FILE"),
 		ModelsFile:   getEnv("MODELS_FILE", "/app/data/models.json"),
 		SettingsFile: getEnv("SETTINGS_FILE", "/app/data/settings.json"),
+		APIKeysFile:  getEnv("APIKEYS_FILE", "/app/data/apikeys.json"),
 		LogLevel:     getEnv("LOG_LEVEL", "info"),
 		KiroVersion:  getEnv("KIRO_VERSION", "1.0.0"),
 		StaticDir:    getEnv("STATIC_DIR", "./static"),

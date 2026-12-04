@@ -78,7 +78,7 @@ export default function App() {
     chat: <Chat apiKey={apiKey} />,
     accounts: <Accounts apiKey={apiKey} />,
     models: <Models apiKey={apiKey} />,
-    apikeys: <ApiKeys />,
+    apikeys: <ApiKeys apiKey={apiKey} />,
     settings: (
       <Settings
         apiKey={apiKey}
