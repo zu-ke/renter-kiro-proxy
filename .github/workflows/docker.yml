@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 env:
-  IMAGE_NAME: zukedog/kiro-proxy
+  IMAGE_NAME: zukedog/renter-kiro-proxy
 
 jobs:
   build-and-push:

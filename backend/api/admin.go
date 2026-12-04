@@ -5,7 +5,7 @@ import (
 	"io"
 	"net/http"
 
-	"kiro-proxy/pool"
+	"renter-kiro-proxy/pool"
 )
 
 // handleAccounts dispatches GET and POST on /api/accounts

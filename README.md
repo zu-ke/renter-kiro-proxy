@@ -1,6 +1,6 @@
-# Kiro Proxy
+# Renter Kiro Proxy
 
-![Build and Push Docker Image](https://github.com/zu-ke/kiro-proxy/actions/workflows/docker.yml/badge.svg)
+![Build and Push Docker Image](https://github.com/zu-ke/renter-kiro-proxy/actions/workflows/docker.yml/badge.svg)
 
 多 Kiro 账号聚合代理，兼容 Anthropic / OpenAI / Gemini 协议，Go 后端 + React 管理面板，Docker Compose 部署（内置 PostgreSQL 持久化）。
 
@@ -16,7 +16,7 @@ docker compose up -d
 
 首次启动会同时拉起 PostgreSQL，自动建表，并把已有 `data/*.json` 导入数据库。
 
-镜像：`zukedog/kiro-proxy:latest`（linux/amd64）。每次推送到 `main` 由 GitHub Actions 自动构建发布，也提供 `sha-<commit>` 与版本标签。
+镜像：`zukedog/renter-kiro-proxy:latest`（linux/amd64）。每次推送到 `main` 由 GitHub Actions 自动构建发布，也提供 `sha-<commit>` 与版本标签。
 
 ### 方式二：从源码构建
 
@@ -231,7 +231,7 @@ POSTGRES_PASSWORD=换成强密码
 ## 目录结构
 
 ```
-kiro-proxy/
+renter-kiro-proxy/
 ├── backend/
 │   ├── main.go
 │   ├── config/        # 配置
@@ -250,6 +250,6 @@ kiro-proxy/
 ## 构建与发布
 
 - 工作流：`.github/workflows/docker.yml`，推送到 `main` 或打 `v*` 标签时自动构建并推送镜像
-- 镜像：`zukedog/kiro-proxy`，标签 `latest`（main）、`sha-<commit>`、`vX.Y.Z`
+- 镜像：`zukedog/renter-kiro-proxy`，标签 `latest`（main）、`sha-<commit>`、`vX.Y.Z`
 - 仓库 Secrets：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`（仅在 Actions 中使用）
 - 当前构建平台：`linux/amd64`；如需 ARM 服务器，在 workflow 的 `platforms` 中追加 `linux/arm64`

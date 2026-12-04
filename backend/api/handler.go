@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"kiro-proxy/config"
-	"kiro-proxy/middleware"
-	"kiro-proxy/pool"
-	"kiro-proxy/storage"
-	"kiro-proxy/usage"
+	"renter-kiro-proxy/config"
+	"renter-kiro-proxy/middleware"
+	"renter-kiro-proxy/pool"
+	"renter-kiro-proxy/storage"
+	"renter-kiro-proxy/usage"
 )
 
 // Server holds shared dependencies for all handlers.

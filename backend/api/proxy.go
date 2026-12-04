@@ -11,8 +11,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"kiro-proxy/kiro"
-	"kiro-proxy/usage"
+	"renter-kiro-proxy/kiro"
+	"renter-kiro-proxy/usage"
 )
 
 // builtinModels 是模型目录不可用时的兜底列表（Kiro SKU）。

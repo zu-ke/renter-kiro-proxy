@@ -22,11 +22,11 @@ services:
           cpus: "0.5"
           memory: 128M
 
-  kiro-proxy:
+  renter-kiro-proxy:
     depends_on:
       postgres:
         condition: service_healthy
-    image: zukedog/kiro-proxy:latest
+    image: zukedog/renter-kiro-proxy:latest
     build:
       context: .
       dockerfile: backend/Dockerfile

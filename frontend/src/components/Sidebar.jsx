@@ -42,10 +42,10 @@ export function Sidebar({ currentPage, onNavigate, theme, onThemeToggle }) {
       <aside className="sidebar" aria-label="主导航">
         <div className="brand">
           <span className="brand-mark" aria-hidden="true">
-            K
+            R
           </span>
           <div className="brand-text">
-            <div className="brand-name">Kiro Proxy</div>
+            <div className="brand-name">Renter Kiro Proxy</div>
             <div className="brand-sub">管理面板</div>
           </div>
         </div>

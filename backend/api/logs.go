@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"kiro-proxy/usage"
+	"renter-kiro-proxy/usage"
 )
 
 func parseIntDefault(s string, def int) int {

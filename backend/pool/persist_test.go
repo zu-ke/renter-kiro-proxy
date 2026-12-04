@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"kiro-proxy/storage"
+	"renter-kiro-proxy/storage"
 )
 
 func testKV(t *testing.T) storage.KV {

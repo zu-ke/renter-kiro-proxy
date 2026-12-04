@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"kiro-proxy/storage"
+	"renter-kiro-proxy/storage"
 )
 
 // APIKey 是面板创建的下游调用密钥。

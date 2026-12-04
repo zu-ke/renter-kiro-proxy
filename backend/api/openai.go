@@ -9,8 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"kiro-proxy/kiro"
-	"kiro-proxy/usage"
+	"renter-kiro-proxy/kiro"
+	"renter-kiro-proxy/usage"
 )
 
 func writeOpenAIError(w http.ResponseWriter, status int, message string) {

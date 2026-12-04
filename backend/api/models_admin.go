@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 
-	"kiro-proxy/kiro"
+	"renter-kiro-proxy/kiro"
 )
 
 // catalogCreds 提供一个可用的账号凭据用于拉取模型目录。

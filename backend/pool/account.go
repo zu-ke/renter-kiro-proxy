@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kiro-proxy/kiro"
+	"renter-kiro-proxy/kiro"
 )
 
 // AccountStatus represents the operational state of an account.

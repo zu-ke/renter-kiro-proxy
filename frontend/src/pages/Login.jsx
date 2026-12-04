@@ -50,10 +50,10 @@ export function Login({ onLogin, theme, onThemeToggle }) {
         <div>
           <div className="auth-brand">
             <span className="brand-mark" aria-hidden="true">
-              K
+              R
             </span>
             <div>
-              <div className="brand-name">Kiro Proxy</div>
+              <div className="brand-name">Renter Kiro Proxy</div>
               <div className="brand-sub">管理面板</div>
             </div>
           </div>

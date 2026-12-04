@@ -14,9 +14,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kiro-proxy/kiro"
-	"kiro-proxy/storage"
-	"kiro-proxy/usage"
+	"renter-kiro-proxy/kiro"
+	"renter-kiro-proxy/storage"
+	"renter-kiro-proxy/usage"
 )
 
 // isClientError 判断上游错误是否是请求本身的问题（400/404/422），

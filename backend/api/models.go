@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"kiro-proxy/kiro"
-	"kiro-proxy/storage"
+	"renter-kiro-proxy/kiro"
+	"renter-kiro-proxy/storage"
 )
 
 const catalogTTL = 10 * time.Minute

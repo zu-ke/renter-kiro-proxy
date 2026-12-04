@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"kiro-proxy/pool"
+	"renter-kiro-proxy/pool"
 )
 
 // handleSettings 读取/更新全局调度设置。

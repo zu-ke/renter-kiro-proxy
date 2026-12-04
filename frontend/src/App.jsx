@@ -109,10 +109,10 @@ export default function App() {
         <div className="mobile-topbar">
           <div className="brand">
             <span className="brand-mark" aria-hidden="true">
-              K
+              R
             </span>
             <div className="brand-text">
-              <div className="brand-name">Kiro Proxy</div>
+              <div className="brand-name">Renter Kiro Proxy</div>
             </div>
           </div>
           <button

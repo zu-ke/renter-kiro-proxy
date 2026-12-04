@@ -11,10 +11,10 @@ import (
 	"syscall"
 	"time"
 
-	"kiro-proxy/api"
-	"kiro-proxy/config"
-	"kiro-proxy/pool"
-	"kiro-proxy/storage"
+	"renter-kiro-proxy/api"
+	"renter-kiro-proxy/config"
+	"renter-kiro-proxy/pool"
+	"renter-kiro-proxy/storage"
 )
 
 func main() {

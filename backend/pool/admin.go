@@ -10,8 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"kiro-proxy/kiro"
-	"kiro-proxy/storage"
+	"renter-kiro-proxy/kiro"
+	"renter-kiro-proxy/storage"
 )
 
 // Settings 是全局调度参数，管理员可在面板调整。

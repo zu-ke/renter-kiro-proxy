@@ -1,4 +1,4 @@
-module kiro-proxy
+module renter-kiro-proxy
 
 go 1.23
 
