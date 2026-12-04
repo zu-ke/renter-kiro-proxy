@@ -31,20 +31,22 @@ type AnthropicMessage struct {
 }
 
 type AnthropicContentBlock struct {
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	ID        string          `json:"id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Input     json.RawMessage `json:"input,omitempty"`
-	ToolUseID string          `json:"tool_use_id,omitempty"`
-	Content   any             `json:"content,omitempty"` // tool_result 内容：字符串或块数组
-	IsError   bool            `json:"is_error,omitempty"`
+	Type         string          `json:"type"`
+	Text         string          `json:"text,omitempty"`
+	ID           string          `json:"id,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	Input        json.RawMessage `json:"input,omitempty"`
+	ToolUseID    string          `json:"tool_use_id,omitempty"`
+	Content      any             `json:"content,omitempty"` // tool_result 内容：字符串或块数组
+	IsError      bool            `json:"is_error,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 type AnthropicTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 // parseMessage 解析消息内容为文本和各类型块。
@@ -125,6 +127,11 @@ type KiroUserInputMessage struct {
 	ModelID                 string                       `json:"modelId,omitempty"`
 	Origin                  string                       `json:"origin"`
 	UserInputMessageContext *KiroUserInputMessageContext `json:"userInputMessageContext,omitempty"`
+	CachePoint              *KiroCachePoint              `json:"cachePoint,omitempty"`
+}
+
+type KiroCachePoint struct {
+	Type string `json:"type"`
 }
 
 type KiroUserInputMessageContext struct {
@@ -134,6 +141,7 @@ type KiroUserInputMessageContext struct {
 
 type KiroToolEntry struct {
 	ToolSpecification *KiroToolSpecification `json:"toolSpecification,omitempty"`
+	CachePoint        *KiroCachePoint        `json:"cachePoint,omitempty"`
 }
 
 type KiroToolSpecification struct {
@@ -169,9 +177,10 @@ type KiroHistoryEntry struct {
 }
 
 type KiroAssistantResponseMessage struct {
-	MessageID string               `json:"messageId,omitempty"`
-	Content   string               `json:"content"`
-	ToolUses  []KiroHistoryToolUse `json:"toolUses,omitempty"`
+	MessageID  string               `json:"messageId,omitempty"`
+	Content    string               `json:"content"`
+	ToolUses   []KiroHistoryToolUse `json:"toolUses,omitempty"`
+	CachePoint *KiroCachePoint      `json:"cachePoint,omitempty"`
 }
 
 const (
@@ -378,11 +387,14 @@ func sanitizeSchema(schema map[string]interface{}) map[string]interface{} {
 }
 
 // convertTools 把 Anthropic 工具定义转成 Kiro toolSpecification 列表。
+// 带 cache_control 的工具后插入 cachePoint；客户端未显式标注时，
+// 在工具列表末尾补一个缓存点，尽量让工具前缀命中缓存。
 func convertTools(tools []AnthropicTool) []KiroToolEntry {
 	if len(tools) == 0 {
 		return nil
 	}
-	entries := make([]KiroToolEntry, 0, len(tools))
+	entries := make([]KiroToolEntry, 0, len(tools)+1)
+	cachePoints := 0
 	for _, t := range tools {
 		if t.Name == "" {
 			continue
@@ -407,6 +419,13 @@ func convertTools(tools []AnthropicTool) []KiroToolEntry {
 				InputSchema: KiroInputSchema{JSON: sanitized},
 			},
 		})
+		if len(t.CacheControl) > 0 && cachePoints < 4 {
+			entries = append(entries, KiroToolEntry{CachePoint: &KiroCachePoint{Type: "default"}})
+			cachePoints++
+		}
+	}
+	if cachePoints == 0 && len(entries) > 0 {
+		entries = append(entries, KiroToolEntry{CachePoint: &KiroCachePoint{Type: "default"}})
 	}
 	return entries
 }
@@ -500,6 +519,33 @@ func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
 		history = append(sysPair, history...)
 	}
 
+	// 缓存点：工具列表末尾 + system 结束 + 最后一条历史，最多 4 个。
+	cachePoints := 0
+	for _, t := range req.Tools {
+		if len(t.CacheControl) > 0 {
+			cachePoints++
+		}
+	}
+	if len(req.Tools) > 0 && cachePoints == 0 {
+		cachePoints = 1
+	}
+	if req.System != "" && len(history) > 1 && cachePoints < 4 {
+		if ack := history[1].AssistantResponseMessage; ack != nil && ack.CachePoint == nil {
+			ack.CachePoint = &KiroCachePoint{Type: "default"}
+			cachePoints++
+		}
+	}
+	if len(history) > 0 && cachePoints < 4 {
+		last := &history[len(history)-1]
+		if last.UserInputMessage != nil && last.UserInputMessage.CachePoint == nil {
+			last.UserInputMessage.CachePoint = &KiroCachePoint{Type: "default"}
+			cachePoints++
+		} else if last.AssistantResponseMessage != nil && last.AssistantResponseMessage.CachePoint == nil {
+			last.AssistantResponseMessage.CachePoint = &KiroCachePoint{Type: "default"}
+			cachePoints++
+		}
+	}
+
 	// 当前消息：文本 + 工具结果 + 工具定义
 	lastText, lastBlocks := parseMessage(last)
 	var currentResults []KiroToolResult
@@ -544,7 +590,7 @@ func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
 
 // KiroEvent 是从上游事件流解出的一条事件。
 type KiroEvent struct {
-	Type      string // "delta" | "reasoning" | "toolUse" | "done" | 其他
+	Type      string // "delta" | "reasoning" | "usage" | "toolUse" | "done" | 其他
 	Content   string // 文本增量
 	Thinking  string // reasoningContentEvent → text
 	Signature string // reasoningContentEvent → signature
@@ -554,6 +600,14 @@ type KiroEvent struct {
 	ToolInput string
 	ToolStop  bool
 	Done      bool
+
+	// metadataEvent / meteringEvent 的 token 统计
+	InputTokens      int
+	OutputTokens     int
+	TotalTokens      int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	Credits          float64
 }
 
 // ParseKiroEvent decodes one event stream message into a KiroEvent.
@@ -610,6 +664,43 @@ func ParseKiroEvent(msg EventMessage) (*KiroEvent, error) {
 			ev.ToolInput = s
 		}
 		return ev, nil
+	case "metadataEvent":
+		var payload struct {
+			TokenUsage struct {
+				UncachedInputTokens   int `json:"uncachedInputTokens"`
+				OutputTokens          int `json:"outputTokens"`
+				TotalTokens           int `json:"totalTokens"`
+				CacheReadInputTokens  int `json:"cacheReadInputTokens"`
+				CacheWriteInputTokens int `json:"cacheWriteInputTokens"`
+			} `json:"tokenUsage"`
+		}
+		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+			return nil, err
+		}
+		tu := payload.TokenUsage
+		return &KiroEvent{
+			Type:             "usage",
+			InputTokens:      tu.UncachedInputTokens,
+			OutputTokens:     tu.OutputTokens,
+			TotalTokens:      tu.TotalTokens,
+			CacheReadTokens:  tu.CacheReadInputTokens,
+			CacheWriteTokens: tu.CacheWriteInputTokens,
+		}, nil
+	case "meteringEvent":
+		var payload struct {
+			Usage        float64 `json:"usage"`
+			InputTokens  int     `json:"inputTokens"`
+			OutputTokens int     `json:"outputTokens"`
+		}
+		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+			return nil, err
+		}
+		return &KiroEvent{
+			Type:         "usage",
+			InputTokens:  payload.InputTokens,
+			OutputTokens: payload.OutputTokens,
+			Credits:      payload.Usage,
+		}, nil
 	case "messageMetadataEvent", "contextUsageEvent":
 		return &KiroEvent{Type: eventType}, nil
 	case "endEvent", "":
@@ -739,14 +830,14 @@ func AnthropicBlockStop(index int) string {
 }
 
 // AnthropicSSEStop 返回流结束事件。
-func AnthropicSSEStop(stopReason string) string {
+func AnthropicSSEStop(stopReason string, outputTokens int) string {
 	if stopReason == "" {
 		stopReason = "end_turn"
 	}
 	msg2, _ := json.Marshal(map[string]interface{}{
 		"type":  "message_delta",
 		"delta": map[string]string{"stop_reason": stopReason, "stop_sequence": ""},
-		"usage": map[string]int{"output_tokens": 0},
+		"usage": map[string]int{"output_tokens": outputTokens},
 	})
 	msg3, _ := json.Marshal(map[string]interface{}{"type": "message_stop"})
 	return sse("message_delta", string(msg2)) + sse("message_stop", string(msg3)) + "data: [DONE]\n\n"

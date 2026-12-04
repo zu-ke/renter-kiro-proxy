@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"kiro-proxy/kiro"
+	"kiro-proxy/usage"
 )
 
 func writeOpenAIError(w http.ResponseWriter, status int, message string) {
@@ -41,45 +42,69 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	entry := usage.NewEntry("openai", "/v1/chat/completions", "", false, s.logs.BodyLimit())
+	status := http.StatusOK
+	errMsg := ""
+	defer func() {
+		entry.Finish(status, errMsg)
+		s.logs.Add(entry)
+	}()
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32*1024*1024))
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "failed to read request body")
+		status = http.StatusBadRequest
+		errMsg = "failed to read request body"
+		writeOpenAIError(w, status, errMsg)
 		return
 	}
+	entry.SetRequest(body)
+	entry.SetInputEstimate(body)
 	if !utf8.Valid(body) {
-		writeOpenAIError(w, http.StatusBadRequest, "request body is not valid UTF-8")
+		status = http.StatusBadRequest
+		errMsg = "request body is not valid UTF-8"
+		writeOpenAIError(w, status, errMsg)
 		return
 	}
 
 	var req kiro.OpenAIChatRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
+		status = http.StatusBadRequest
+		errMsg = fmt.Sprintf("invalid JSON: %v", err)
+		writeOpenAIError(w, status, errMsg)
 		return
 	}
+	entry.Model = req.Model
+	entry.Stream = req.Stream
 
 	conv, err := kiro.OpenAIToAnthropic(&req)
 	if err != nil {
-		writeOpenAIError(w, http.StatusBadRequest, err.Error())
+		status = http.StatusBadRequest
+		errMsg = err.Error()
+		writeOpenAIError(w, status, errMsg)
 		return
 	}
 
-	resp, err := s.prepareAndSend(r.Context(), conv)
+	resp, err := s.prepareAndSend(r.Context(), conv, entry)
 	if err != nil {
 		if se, ok := err.(*statusError); ok {
+			status = se.status
+			errMsg = se.msg
 			writeOpenAIError(w, se.status, se.msg)
 			return
 		}
-		writeOpenAIError(w, http.StatusServiceUnavailable, err.Error())
+		status = http.StatusServiceUnavailable
+		errMsg = err.Error()
+		writeOpenAIError(w, status, err.Error())
 		return
 	}
 	defer resp.Body.Close()
 
 	if req.Stream {
 		includeUsage := req.StreamOptions != nil && req.StreamOptions.IncludeUsage
-		openAIStreamResponse(w, resp.Body, req.Model, includeUsage)
+		openAIStreamResponse(w, resp.Body, req.Model, includeUsage, entry)
 		return
 	}
-	openAINonStreamResponse(w, resp.Body, req.Model)
+	openAINonStreamResponse(w, resp.Body, req.Model, entry)
 }
 
 func openAIUsage() map[string]int {
@@ -87,8 +112,8 @@ func openAIUsage() map[string]int {
 }
 
 // openAINonStreamResponse collects Kiro output and emits an OpenAI chat.completion.
-func openAINonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
-	out := collectKiroOutput(body)
+func openAINonStreamResponse(w http.ResponseWriter, body io.Reader, model string, entry *usage.Entry) {
+	out := collectKiroOutput(body, entry)
 
 	calls := make([]map[string]interface{}, 0, len(out.Tools))
 	for i, t := range out.Tools {
@@ -128,7 +153,22 @@ func openAINonStreamResponse(w http.ResponseWriter, body io.Reader, model string
 		finish = "tool_calls"
 	}
 
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	promptTokens := out.InputTokens + out.CacheReadTokens + out.CacheWriteTokens
+	completionTokens := out.OutputTokens
+	totalTokens := out.TotalTokens
+	if totalTokens == 0 {
+		totalTokens = promptTokens + completionTokens
+	}
+	usageMap := map[string]interface{}{
+		"prompt_tokens":     promptTokens,
+		"completion_tokens": completionTokens,
+		"total_tokens":      totalTokens,
+	}
+	if out.CacheReadTokens > 0 {
+		usageMap["prompt_tokens_details"] = map[string]int{"cached_tokens": out.CacheReadTokens}
+	}
+
+	writeJSONLogged(w, http.StatusOK, map[string]interface{}{
 		"id":      fmt.Sprintf("chatcmpl-%d", time.Now().UnixNano()),
 		"object":  "chat.completion",
 		"created": time.Now().Unix(),
@@ -139,12 +179,12 @@ func openAINonStreamResponse(w http.ResponseWriter, body io.Reader, model string
 			"finish_reason": finish,
 			"logprobs":      nil,
 		}},
-		"usage": openAIUsage(),
-	})
+		"usage": usageMap,
+	}, entry)
 }
 
 // openAIStreamResponse converts Kiro events into OpenAI SSE chunks.
-func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, includeUsage bool) {
+func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, includeUsage bool, entry *usage.Entry) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -163,7 +203,11 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 
 	send := func(payload map[string]interface{}) {
 		b, _ := json.Marshal(payload)
-		fmt.Fprintf(w, "data: %s\n\n", b)
+		s := fmt.Sprintf("data: %s\n\n", b)
+		fmt.Fprint(w, s)
+		if entry != nil {
+			entry.AppendResponse(s)
+		}
 		flush()
 	}
 	chunk := func(delta map[string]interface{}, finish interface{}) map[string]interface{} {
@@ -183,6 +227,7 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 	send(chunk(map[string]interface{}{"role": "assistant", "content": ""}, nil))
 
 	var acc toolAcc
+	var outBuf strings.Builder
 	toolIndex := 0
 	sawTool := false
 
@@ -220,18 +265,31 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 			if ev.Thinking == "" {
 				return
 			}
+			if entry != nil {
+				entry.MarkFirstToken()
+			}
 			if acc.active {
 				flushTool()
 			}
 			send(chunk(map[string]interface{}{"reasoning_content": ev.Thinking}, nil))
+			outBuf.WriteString(ev.Thinking)
+		case "usage":
+			if entry != nil {
+				entry.SetUsage(ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.CacheWriteTokens, ev.TotalTokens)
+				entry.SetCredits(ev.Credits)
+			}
 		case "delta":
 			if ev.Content == "" {
 				return
+			}
+			if entry != nil {
+				entry.MarkFirstToken()
 			}
 			if acc.active {
 				flushTool()
 			}
 			send(chunk(map[string]interface{}{"content": ev.Content}, nil))
+			outBuf.WriteString(ev.Content)
 		case "toolUse":
 			if ev.ToolUseID != "" && acc.active && ev.ToolUseID != acc.id {
 				flushTool()
@@ -245,6 +303,7 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 			}
 			if ev.ToolInput != "" {
 				acc.input.WriteString(ev.ToolInput)
+				outBuf.WriteString(ev.ToolInput)
 			}
 			if ev.ToolStop {
 				flushTool()
@@ -253,6 +312,10 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 	})
 	flushTool()
 
+	if entry != nil {
+		entry.MarkBodyEnd()
+		entry.SetOutputEstimate(outBuf.String())
+	}
 	finish := "stop"
 	if sawTool {
 		finish = "tool_calls"
@@ -260,16 +323,33 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 	send(chunk(map[string]interface{}{}, finish))
 
 	if includeUsage {
+		promptTokens, completionTokens, totalTokens := 0, 0, 0
+		if entry != nil {
+			promptTokens = entry.InputTokens + entry.CacheReadTokens + entry.CacheWriteTokens
+			completionTokens = entry.OutputTokens
+			totalTokens = entry.TotalTokens
+			if totalTokens == 0 {
+				totalTokens = promptTokens + completionTokens
+			}
+		}
 		send(map[string]interface{}{
 			"id":      id,
 			"object":  "chat.completion.chunk",
 			"created": created,
 			"model":   model,
 			"choices": []interface{}{},
-			"usage":   openAIUsage(),
+			"usage": map[string]int{
+				"prompt_tokens":     promptTokens,
+				"completion_tokens": completionTokens,
+				"total_tokens":      totalTokens,
+			},
 		})
 	}
 
-	fmt.Fprint(w, "data: [DONE]\n\n")
+	done := "data: [DONE]\n\n"
+	fmt.Fprint(w, done)
+	if entry != nil {
+		entry.AppendResponse(done)
+	}
 	flush()
 }

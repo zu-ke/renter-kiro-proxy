@@ -63,8 +63,15 @@ func TestOpenAIToAnthropicSystemToolsAndChoice(t *testing.T) {
 		t.Fatal("missing userInputMessageContext")
 	}
 	tools, ok := ctx["tools"].([]interface{})
-	if !ok || len(tools) != 1 {
+	if !ok || len(tools) != 2 {
 		t.Fatalf("payload tools = %v", ctx["tools"])
+	}
+	if _, ok := tools[0].(map[string]interface{})["toolSpecification"]; !ok {
+		t.Fatalf("first tool entry = %v", tools[0])
+	}
+	cp, ok := tools[1].(map[string]interface{})["cachePoint"].(map[string]interface{})
+	if !ok || cp["type"] != "default" {
+		t.Fatalf("expected trailing cachePoint, got %v", tools[1])
 	}
 	if current["modelId"] != "claude-sonnet-4.6" {
 		t.Errorf("modelId = %v", current["modelId"])

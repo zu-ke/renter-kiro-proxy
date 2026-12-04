@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"kiro-proxy/kiro"
+	"kiro-proxy/usage"
 )
 
 func writeGeminiError(w http.ResponseWriter, status int, message string) {
@@ -125,45 +126,67 @@ func (s *Server) handleGeminiGenerate(w http.ResponseWriter, r *http.Request, mo
 		return
 	}
 
+	entry := usage.NewEntry("gemini", r.URL.Path, model, stream, s.logs.BodyLimit())
+	status := http.StatusOK
+	errMsg := ""
+	defer func() {
+		entry.Finish(status, errMsg)
+		s.logs.Add(entry)
+	}()
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32*1024*1024))
 	if err != nil {
-		writeGeminiError(w, http.StatusBadRequest, "failed to read request body")
+		status = http.StatusBadRequest
+		errMsg = "failed to read request body"
+		writeGeminiError(w, status, errMsg)
 		return
 	}
+	entry.SetRequest(body)
+	entry.SetInputEstimate(body)
 	if !utf8.Valid(body) {
-		writeGeminiError(w, http.StatusBadRequest, "request body is not valid UTF-8")
+		status = http.StatusBadRequest
+		errMsg = "request body is not valid UTF-8"
+		writeGeminiError(w, status, errMsg)
 		return
 	}
 
 	var req kiro.GeminiRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		writeGeminiError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
+		status = http.StatusBadRequest
+		errMsg = fmt.Sprintf("invalid JSON: %v", err)
+		writeGeminiError(w, status, errMsg)
 		return
 	}
 
 	conv, err := kiro.GeminiToAnthropic(&req)
 	if err != nil {
-		writeGeminiError(w, http.StatusBadRequest, err.Error())
+		status = http.StatusBadRequest
+		errMsg = err.Error()
+		writeGeminiError(w, status, errMsg)
 		return
 	}
 	conv.Model = model
 
-	resp, err := s.prepareAndSend(r.Context(), conv)
+	resp, err := s.prepareAndSend(r.Context(), conv, entry)
 	if err != nil {
 		if se, ok := err.(*statusError); ok {
+			status = se.status
+			errMsg = se.msg
 			writeGeminiError(w, se.status, se.msg)
 			return
 		}
-		writeGeminiError(w, http.StatusServiceUnavailable, err.Error())
+		status = http.StatusServiceUnavailable
+		errMsg = err.Error()
+		writeGeminiError(w, status, err.Error())
 		return
 	}
 	defer resp.Body.Close()
 
 	if stream {
-		geminiStreamResponse(w, resp.Body, model)
+		geminiStreamResponse(w, resp.Body, model, entry)
 		return
 	}
-	geminiNonStreamResponse(w, resp.Body, model)
+	geminiNonStreamResponse(w, resp.Body, model, entry)
 }
 
 func parseJSONObject(s string) map[string]interface{} {
@@ -178,7 +201,21 @@ func geminiUsage() map[string]int {
 	return map[string]int{"promptTokenCount": 0, "candidatesTokenCount": 0, "totalTokenCount": 0}
 }
 
-func geminiResponse(model string, parts []map[string]interface{}, finish string) map[string]interface{} {
+func geminiUsageWith(prompt, candidates, total int) map[string]int {
+	if total == 0 {
+		total = prompt + candidates
+	}
+	return map[string]int{
+		"promptTokenCount":     prompt,
+		"candidatesTokenCount": candidates,
+		"totalTokenCount":      total,
+	}
+}
+
+func geminiResponse(model string, parts []map[string]interface{}, finish string, u map[string]int) map[string]interface{} {
+	if u == nil {
+		u = geminiUsage()
+	}
 	candidate := map[string]interface{}{
 		"content": map[string]interface{}{"role": "model", "parts": parts},
 		"index":   0,
@@ -188,13 +225,13 @@ func geminiResponse(model string, parts []map[string]interface{}, finish string)
 	}
 	return map[string]interface{}{
 		"candidates":    []interface{}{candidate},
-		"usageMetadata": geminiUsage(),
+		"usageMetadata": u,
 		"modelVersion":  model,
 	}
 }
 
-func geminiNonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
-	out := collectKiroOutput(body)
+func geminiNonStreamResponse(w http.ResponseWriter, body io.Reader, model string, entry *usage.Entry) {
+	out := collectKiroOutput(body, entry)
 
 	parts := make([]map[string]interface{}, 0, 2+len(out.Tools))
 	if out.Thinking != "" {
@@ -211,10 +248,12 @@ func geminiNonStreamResponse(w http.ResponseWriter, body io.Reader, model string
 			},
 		})
 	}
-	writeJSON(w, http.StatusOK, geminiResponse(model, parts, "STOP"))
+	prompt := out.InputTokens + out.CacheReadTokens + out.CacheWriteTokens
+	writeJSONLogged(w, http.StatusOK,
+		geminiResponse(model, parts, "STOP", geminiUsageWith(prompt, out.OutputTokens, out.TotalTokens)), entry)
 }
 
-func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
+func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string, entry *usage.Entry) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -229,11 +268,16 @@ func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 	}
 	send := func(payload map[string]interface{}) {
 		b, _ := json.Marshal(payload)
-		fmt.Fprintf(w, "data: %s\n\n", b)
+		s := fmt.Sprintf("data: %s\n\n", b)
+		fmt.Fprint(w, s)
+		if entry != nil {
+			entry.AppendResponse(s)
+		}
 		flush()
 	}
 
 	var acc toolAcc
+	var outBuf strings.Builder
 	flushTool := func() {
 		if !acc.active {
 			return
@@ -243,7 +287,7 @@ func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 				"name": acc.name,
 				"args": parseJSONObject(acc.input.String()),
 			},
-		}}, ""))
+		}}, "", nil))
 		acc = toolAcc{}
 	}
 
@@ -253,18 +297,31 @@ func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			if ev.Thinking == "" {
 				return
 			}
+			if entry != nil {
+				entry.MarkFirstToken()
+			}
 			if acc.active {
 				flushTool()
 			}
-			send(geminiResponse(model, []map[string]interface{}{{"text": ev.Thinking, "thought": true}}, ""))
+			send(geminiResponse(model, []map[string]interface{}{{"text": ev.Thinking, "thought": true}}, "", nil))
+			outBuf.WriteString(ev.Thinking)
+		case "usage":
+			if entry != nil {
+				entry.SetUsage(ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.CacheWriteTokens, ev.TotalTokens)
+				entry.SetCredits(ev.Credits)
+			}
 		case "delta":
 			if ev.Content == "" {
 				return
 			}
+			if entry != nil {
+				entry.MarkFirstToken()
+			}
 			if acc.active {
 				flushTool()
 			}
-			send(geminiResponse(model, []map[string]interface{}{{"text": ev.Content}}, ""))
+			send(geminiResponse(model, []map[string]interface{}{{"text": ev.Content}}, "", nil))
+			outBuf.WriteString(ev.Content)
 		case "toolUse":
 			if ev.ToolUseID != "" && acc.active && ev.ToolUseID != acc.id {
 				flushTool()
@@ -278,6 +335,7 @@ func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			}
 			if ev.ToolInput != "" {
 				acc.input.WriteString(ev.ToolInput)
+				outBuf.WriteString(ev.ToolInput)
 			}
 			if ev.ToolStop {
 				flushTool()
@@ -286,7 +344,17 @@ func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 	})
 	flushTool()
 
-	send(geminiResponse(model, []map[string]interface{}{}, "STOP"))
+	if entry != nil {
+		entry.MarkBodyEnd()
+		entry.SetOutputEstimate(outBuf.String())
+	}
+	prompt, completion, total := 0, 0, 0
+	if entry != nil {
+		prompt = entry.InputTokens + entry.CacheReadTokens + entry.CacheWriteTokens
+		completion = entry.OutputTokens
+		total = entry.TotalTokens
+	}
+	send(geminiResponse(model, []map[string]interface{}{}, "STOP", geminiUsageWith(prompt, completion, total)))
 }
 
 func (s *Server) handleGeminiCountTokens(w http.ResponseWriter, r *http.Request) {

@@ -12,6 +12,7 @@ import (
 	"kiro-proxy/config"
 	"kiro-proxy/middleware"
 	"kiro-proxy/pool"
+	"kiro-proxy/usage"
 )
 
 // Server holds shared dependencies for all handlers.
@@ -20,6 +21,7 @@ type Server struct {
 	pool  *pool.Pool
 	store *modelStore
 	keys  *keyStore
+	logs  *usage.Store
 }
 
 func NewServer(cfg *config.Config, p *pool.Pool) *Server {
@@ -28,6 +30,7 @@ func NewServer(cfg *config.Config, p *pool.Pool) *Server {
 		pool:  p,
 		store: newModelStore(cfg.ModelsFile),
 		keys:  newKeyStore(cfg.APIKeysFile),
+		logs:  usage.NewStore(cfg.LogLimit, cfg.LogBodyLimit),
 	}
 	if err := s.keys.load(); err != nil {
 		log.Printf(`{"level":"warn","msg":"apikeys load failed","err":%q}`, err.Error())
@@ -68,6 +71,9 @@ func (s *Server) NewRouter() http.Handler {
 	mux.Handle("/api/models/refresh", adminAuth(http.HandlerFunc(s.handleModelsRefresh)))
 	mux.Handle("/api/settings", adminAuth(http.HandlerFunc(s.handleSettings)))
 	mux.Handle("/api/events", adminAuth(http.HandlerFunc(s.handleEvents)))
+	mux.Handle("/api/logs", adminAuth(http.HandlerFunc(s.handleLogs)))
+	mux.Handle("/api/logs/stats", adminAuth(http.HandlerFunc(s.handleLogsStats)))
+	mux.Handle("/api/logs/", adminAuth(http.HandlerFunc(s.handleLogByID)))
 	mux.Handle("/api/keys", adminAuth(http.HandlerFunc(s.handleAPIKeys)))
 	mux.Handle("/api/keys/", adminAuth(http.HandlerFunc(s.handleAPIKeyByID)))
 
@@ -153,6 +159,21 @@ func writeJSON(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(v)
+}
+
+// writeJSONLogged 写出响应，并把响应体记录到使用日志。
+func writeJSONLogged(w http.ResponseWriter, status int, v interface{}, entry *usage.Entry) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to encode response")
+		return
+	}
+	if entry != nil {
+		entry.SetResponse(string(b))
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
 }
 
 func writeError(w http.ResponseWriter, status int, msg string) {

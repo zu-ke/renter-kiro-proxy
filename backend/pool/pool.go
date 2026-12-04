@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"kiro-proxy/kiro"
+	"kiro-proxy/usage"
 )
 
 // isClientError 判断上游错误是否是请求本身的问题（400/404/422），
@@ -297,6 +298,11 @@ func (p *Pool) pick() *Account {
 }
 
 func (p *Pool) SendRequest(ctx context.Context, payload []byte) (*http.Response, error) {
+	return p.SendRequestTraced(ctx, payload, nil)
+}
+
+// SendRequestTraced 与 SendRequest 相同，但会把每次账号尝试写入 trace，供使用日志记录。
+func (p *Pool) SendRequestTraced(ctx context.Context, payload []byte, trace *usage.Trace) (*http.Response, error) {
 	maxRetries := p.GetSettings().MaxRetries
 	if maxRetries < 1 {
 		maxRetries = 1
@@ -304,10 +310,29 @@ func (p *Pool) SendRequest(ctx context.Context, payload []byte) (*http.Response,
 	cooldown := time.Duration(p.GetSettings().CooldownMinutes) * time.Minute
 	disableAfter := p.GetSettings().DisableAfterFails
 
+	record := func(acct *Account, status int, errMsg string, retried bool, dur int64) {
+		if trace == nil {
+			return
+		}
+		id, email := "", ""
+		if acct != nil {
+			id, email = acct.ID, acct.Email
+		}
+		trace.Record(usage.Attempt{
+			AccountID:  id,
+			Email:      email,
+			Status:     status,
+			Error:      errMsg,
+			Retried:    retried,
+			DurationMs: dur,
+		})
+	}
+
 	var lastErr error
 	for attempt := 0; attempt < maxRetries; attempt++ {
 		acct := p.pick()
 		if acct == nil {
+			record(nil, 0, "no available accounts in pool", false, 0)
 			return nil, fmt.Errorf("no available accounts in pool")
 		}
 		if attempt > 0 {
@@ -316,12 +341,14 @@ func (p *Pool) SendRequest(ctx context.Context, payload []byte) (*http.Response,
 		}
 		if acct.NeedsRefresh() {
 			if err := p.refreshAccountToken(acct); err != nil {
+				record(acct, 0, "刷新令牌失败: "+err.Error(), attempt+1 < maxRetries, 0)
 				p.failAccount(acct, "刷新令牌失败: "+err.Error(), cooldown, disableAfter)
 				lastErr = err
 				continue
 			}
 		}
 		if !acct.AcquireSlot() {
+			record(acct, 0, "account concurrency limit reached", attempt+1 < maxRetries, 0)
 			continue
 		}
 		start := time.Now()
@@ -329,16 +356,24 @@ func (p *Pool) SendRequest(ctx context.Context, payload []byte) (*http.Response,
 		latency := time.Since(start).Milliseconds()
 		acct.ReleaseSlot()
 		if err != nil {
+			status := 0
+			var ue *kiro.UpstreamError
+			if errors.As(err, &ue) {
+				status = ue.Status
+			}
 			if isClientError(err) {
 				// 请求本身有问题：不计入账号失败，也不重试
+				record(acct, status, err.Error(), false, latency)
 				atomic.AddInt64(&p.totalFailure, 1)
 				return nil, err
 			}
+			record(acct, status, err.Error(), attempt+1 < maxRetries, latency)
 			p.failAccount(acct, err.Error(), cooldown, disableAfter)
 			lastErr = err
 			atomic.AddInt64(&p.totalFailure, 1)
 			continue
 		}
+		record(acct, 200, "", false, latency)
 		acct.RecordSuccess(latency)
 		atomic.AddInt64(&p.totalRequests, 1)
 		atomic.AddInt64(&p.totalSuccess, 1)

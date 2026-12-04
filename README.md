@@ -47,6 +47,7 @@ export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
 | 模型目录实时拉取（ListAvailableModels） | ✅ 23+ 模型 |
 | 模型列表格式 | ✅ OpenAI/Anthropic 超集 + Gemini `/v1beta/models` |
 | 下游模型白名单 | ✅ 面板开关控制 |
+| 使用日志 | ✅ 每次调用的账号、token、耗时、请求/响应体、重试明细，支持搜索筛选 |
 | `/v1/messages/count_tokens` | ✅ 粗略估算 |
 | Anthropic 官方错误信封 | ✅ `{"type":"error","error":{...}}` |
 | 图片输入 | ❌ 暂不支持（三种协议均返回明确错误） |
@@ -67,6 +68,10 @@ export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
 | `GET /api/keys` | 下游 API 密钥列表 |
 | `POST /api/keys` | 创建下游密钥 `{"name":"…","key":"可选自定义值"}` |
 | `DELETE /api/keys/:id` | 删除下游密钥（立即失效） |
+| `GET /api/logs` | 使用日志查询（`q` / `model` / `account` / `protocol` / `stream` / `status` / `codes` / `errors` / `limit` / `offset`） |
+| `GET /api/logs/stats` | 近 60 秒 RPM/TPM、成功率、缓存命中率 |
+| `GET /api/logs/:id` | 单条日志详情（完整请求/响应体） |
+| `DELETE /api/logs` | 清空日志 |
 | `GET /api/stats` | 全局统计（含 totalRetries） |
 | `GET /api/accounts` | 账号列表（脱敏，含额度/失败/重试） |
 | `POST /api/accounts` | 导入账号（对象或数组） |
@@ -121,6 +126,24 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 - OpenAI 兼容层输出 `reasoning_content`；Gemini 兼容层输出 `thought: true` 的 part
 - 工具调用场景是否产生思考由上游模型决定，代理按实际事件透传，不伪造思考内容
 
+## 使用日志与缓存
+
+**使用日志**（面板「使用日志」页）：
+
+- 记录每次 `/v1/messages`、`/v1/chat/completions`、`/v1beta/models/*:generateContent` 调用
+- 字段：时间、协议、模型、账号 ID/邮箱、流式与否、HTTP 状态、输入/输出 token、首字耗时、正文耗时、总耗时、输出速度、credits、请求体、响应体、错误、每次账号尝试（状态码、是否重试、耗时、错误）
+- 重试分类：`retry_codes` 为触发重试的状态码，`no_retry_codes` 为不重试的状态码（400/404/422）
+- 搜索：`q` 同时匹配模型、账号、错误和请求/响应体；`errors` 支持逗号分隔的多个关键字模糊匹配
+- 日志保存在内存环形缓冲区（默认 2000 条，`LOG_LIMIT`），重启清空；请求/响应体默认各截断到 16 KB（`LOG_BODY_LIMIT`）
+
+**Token 统计说明**：Kiro 上游对部分账号只返回 `stopReason` 和 credits，不返回 tokenUsage。此时输入/输出 token 为本地估算（ASCII 约 4 字符/token，非 ASCII 约 1 字符/token），响应中 `tokens_estimated` 会标记为 `true`；如果上游返回真实 token，则优先使用真实值。
+
+**缓存**：
+
+- Anthropic 工具的 `cache_control` 会转换为 Kiro `cachePoint`；未显式标注时在工具列表末尾补一个缓存点
+- system 结束位置、最后一条历史消息也会插入 `cachePoint`，总计最多 4 个断点
+- 上游若返回 `cacheReadInputTokens`/`cacheWriteInputTokens` 会写入日志和 `/api/logs/stats`；未返回时缓存命中率显示为 `—`，不代表缓存未生效
+
 ## 密钥体系
 
 | 密钥 | 用途 | 存储位置 |
@@ -166,6 +189,8 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 | `ACCOUNTS_FILE` | `/app/data/accounts.json` | 账号持久化文件 |
 | `MODELS_FILE` | `/app/data/models.json` | 模型白名单文件 |
 | `APIKEYS_FILE` | `/app/data/apikeys.json` | 下游 API 密钥文件 |
+| `LOG_LIMIT` | `2000` | 内存中保留的日志条数（环形缓冲，重启清空） |
+| `LOG_BODY_LIMIT` | `16384` | 每条日志保存的请求/响应体上限（字节） |
 | `LOG_LEVEL` | `info` | debug/info/warn/error |
 | `STATIC_DIR` | `/app/static` | 前端静态文件目录 |
 

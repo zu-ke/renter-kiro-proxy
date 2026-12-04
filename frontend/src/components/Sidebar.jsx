@@ -5,6 +5,7 @@ const GROUPS = [
     label: '监控',
     items: [
       { id: 'dashboard', label: '总览', icon: 'grid' },
+      { id: 'logs', label: '使用日志', icon: 'clock' },
       { id: 'events', label: '诊断', icon: 'activity' },
     ],
   },
@@ -28,7 +29,7 @@ const GROUPS = [
 const ALL_ITEMS = GROUPS.flatMap((group) => group.items);
 
 // 移动端 tab bar 最多 5 项：保留高频入口，其余页面仍可通过桌面侧边栏访问。
-const MOBILE_ITEMS = ['dashboard', 'accounts', 'models', 'events', 'settings']
+const MOBILE_ITEMS = ['dashboard', 'logs', 'accounts', 'models', 'events', 'settings']
   .map((id) => ALL_ITEMS.find((item) => item.id === id))
   .filter(Boolean);
 

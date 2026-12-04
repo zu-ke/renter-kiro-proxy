@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"kiro-proxy/kiro"
+	"kiro-proxy/usage"
 )
 
 // builtinModels 是模型目录不可用时的兜底列表（Kiro SKU）。
@@ -30,37 +32,59 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	entry := usage.NewEntry("anthropic", "/v1/messages", "", false, s.logs.BodyLimit())
+	status := http.StatusOK
+	errMsg := ""
+	defer func() {
+		entry.Finish(status, errMsg)
+		s.logs.Add(entry)
+	}()
+
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32*1024*1024))
 	if err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, "failed to read request body")
+		status = http.StatusBadRequest
+		errMsg = "failed to read request body"
+		writeAnthropicError(w, status, errMsg)
 		return
 	}
+	entry.SetRequest(body)
+	entry.SetInputEstimate(body)
 	if !utf8.Valid(body) {
-		writeAnthropicError(w, http.StatusBadRequest, "request body is not valid UTF-8; make sure your client sends UTF-8 encoded JSON")
+		status = http.StatusBadRequest
+		errMsg = "request body is not valid UTF-8; make sure your client sends UTF-8 encoded JSON"
+		writeAnthropicError(w, status, errMsg)
 		return
 	}
 
 	var req kiro.AnthropicRequest
 	if err := json.Unmarshal(body, &req); err != nil {
-		writeAnthropicError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
+		status = http.StatusBadRequest
+		errMsg = fmt.Sprintf("invalid JSON: %v", err)
+		writeAnthropicError(w, status, errMsg)
 		return
 	}
+	entry.Model = req.Model
+	entry.Stream = req.Stream
 
-	resp, err := s.prepareAndSend(r.Context(), &req)
+	resp, err := s.prepareAndSend(r.Context(), &req, entry)
 	if err != nil {
 		if se, ok := err.(*statusError); ok {
+			status = se.status
+			errMsg = se.msg
 			writeAnthropicError(w, se.status, se.msg)
 			return
 		}
-		writeAnthropicError(w, http.StatusServiceUnavailable, err.Error())
+		status = http.StatusServiceUnavailable
+		errMsg = err.Error()
+		writeAnthropicError(w, status, err.Error())
 		return
 	}
 	defer resp.Body.Close()
 
 	if req.Stream {
-		streamResponse(w, resp.Body, req.Model)
+		streamResponse(w, resp.Body, req.Model, entry)
 	} else {
-		nonStreamResponse(w, resp.Body, req.Model)
+		nonStreamResponse(w, resp.Body, req.Model, entry)
 	}
 }
 
@@ -73,7 +97,7 @@ type statusError struct {
 func (e *statusError) Error() string { return e.msg }
 
 // prepareAndSend 校验模型白名单、构造 Kiro payload 并发送请求。
-func (s *Server) prepareAndSend(ctx context.Context, req *kiro.AnthropicRequest) (*http.Response, error) {
+func (s *Server) prepareAndSend(ctx context.Context, req *kiro.AnthropicRequest, entry *usage.Entry) (*http.Response, error) {
 	if len(req.Messages) == 0 {
 		return nil, &statusError{http.StatusBadRequest, "messages array is required"}
 	}
@@ -88,8 +112,16 @@ func (s *Server) prepareAndSend(ctx context.Context, req *kiro.AnthropicRequest)
 		return nil, &statusError{http.StatusBadRequest, fmt.Sprintf("failed to build kiro payload: %v", err)}
 	}
 
-	resp, err := s.pool.SendRequest(ctx, payload)
+	trace := &usage.Trace{}
+	resp, err := s.pool.SendRequestTraced(ctx, payload, trace)
+	if entry != nil {
+		entry.SetAttempts(trace.Attempts)
+	}
 	if err != nil {
+		var ue *kiro.UpstreamError
+		if errors.As(err, &ue) && (ue.Status == http.StatusBadRequest || ue.Status == http.StatusNotFound || ue.Status == http.StatusUnprocessableEntity) {
+			return nil, &statusError{ue.Status, fmt.Sprintf("upstream error: %v", err)}
+		}
 		return nil, &statusError{http.StatusServiceUnavailable, fmt.Sprintf("upstream error: %v", err)}
 	}
 	return resp, nil
@@ -131,10 +163,16 @@ type kiroOutput struct {
 	Signature string
 	Redacted  []string
 	Tools     []kiroToolCall
+
+	InputTokens      int
+	OutputTokens     int
+	TotalTokens      int
+	CacheReadTokens  int
+	CacheWriteTokens int
 }
 
-// collectKiroOutput 收集非流式响应中的思考、文本与工具调用。
-func collectKiroOutput(body io.Reader) kiroOutput {
+// collectKiroOutput 收集非流式响应中的思考、文本、工具调用与 token 统计。
+func collectKiroOutput(body io.Reader, entry *usage.Entry) kiroOutput {
 	var out kiroOutput
 	var text strings.Builder
 	var thinking strings.Builder
@@ -152,6 +190,9 @@ func collectKiroOutput(body io.Reader) kiroOutput {
 		switch ev.Type {
 		case "reasoning":
 			if ev.Thinking != "" {
+				if entry != nil {
+					entry.MarkFirstToken()
+				}
 				thinking.WriteString(ev.Thinking)
 			}
 			if ev.Signature != "" {
@@ -160,7 +201,30 @@ func collectKiroOutput(body io.Reader) kiroOutput {
 			if ev.Redacted != "" {
 				out.Redacted = append(out.Redacted, ev.Redacted)
 			}
+		case "usage":
+			if ev.InputTokens > 0 {
+				out.InputTokens = ev.InputTokens
+			}
+			if ev.OutputTokens > 0 {
+				out.OutputTokens = ev.OutputTokens
+			}
+			if ev.TotalTokens > 0 {
+				out.TotalTokens = ev.TotalTokens
+			}
+			if ev.CacheReadTokens > 0 {
+				out.CacheReadTokens = ev.CacheReadTokens
+			}
+			if ev.CacheWriteTokens > 0 {
+				out.CacheWriteTokens = ev.CacheWriteTokens
+			}
+			if entry != nil {
+				entry.SetUsage(ev.InputTokens, ev.OutputTokens, ev.CacheReadTokens, ev.CacheWriteTokens, ev.TotalTokens)
+				entry.SetCredits(ev.Credits)
+			}
 		case "delta":
+			if ev.Content != "" && entry != nil {
+				entry.MarkFirstToken()
+			}
 			text.WriteString(ev.Content)
 		case "toolUse":
 			if ev.ToolUseID != "" && current != nil && ev.ToolUseID != current.ID {
@@ -181,9 +245,27 @@ func collectKiroOutput(body io.Reader) kiroOutput {
 		}
 	})
 	flush()
+	if entry != nil {
+		entry.MarkBodyEnd()
+	}
 	out.Text = text.String()
 	out.Thinking = thinking.String()
 	out.Tools = tools
+	if entry != nil {
+		var est strings.Builder
+		est.WriteString(out.Text)
+		est.WriteString(out.Thinking)
+		for _, t := range out.Tools {
+			est.WriteString(t.Input)
+		}
+		entry.SetOutputEstimate(est.String())
+		if out.InputTokens == 0 {
+			out.InputTokens = entry.InputTokens
+		}
+		if out.OutputTokens == 0 {
+			out.OutputTokens = entry.OutputTokens
+		}
+	}
 	return out
 }
 
@@ -196,7 +278,7 @@ type toolAcc struct {
 }
 
 // streamResponse converts Kiro's event stream into Anthropic SSE format.
-func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
+func streamResponse(w http.ResponseWriter, body io.Reader, model string, entry *usage.Entry) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -209,8 +291,14 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			flusher.Flush()
 		}
 	}
+	emit := func(s string) {
+		fmt.Fprint(w, s)
+		if entry != nil {
+			entry.AppendResponse(s)
+		}
+	}
 
-	fmt.Fprint(w, kiro.AnthropicSSEStart(model))
+	emit(kiro.AnthropicSSEStart(model))
 	flush()
 
 	index := 0
@@ -218,13 +306,14 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 	thinkingOpen := false
 	thinkingSignature := ""
 	sawTool := false
+	var outBuf strings.Builder
 	var acc toolAcc
 
 	closeText := func() {
 		if !textOpen {
 			return
 		}
-		fmt.Fprint(w, kiro.AnthropicBlockStop(index))
+		emit(kiro.AnthropicBlockStop(index))
 		index++
 		textOpen = false
 	}
@@ -234,9 +323,9 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			return
 		}
 		if thinkingSignature != "" {
-			fmt.Fprint(w, kiro.AnthropicSignatureDelta(index, thinkingSignature))
+			emit(kiro.AnthropicSignatureDelta(index, thinkingSignature))
 		}
-		fmt.Fprint(w, kiro.AnthropicBlockStop(index))
+		emit(kiro.AnthropicBlockStop(index))
 		index++
 		thinkingOpen = false
 		thinkingSignature = ""
@@ -252,13 +341,13 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 		if id == "" {
 			id = fmt.Sprintf("toolu_%d", time.Now().UnixNano())
 		}
-		fmt.Fprint(w, kiro.AnthropicToolStart(index, id, acc.name))
+		emit(kiro.AnthropicToolStart(index, id, acc.name))
 		input := acc.input.String()
 		if strings.TrimSpace(input) == "" {
 			input = "{}"
 		}
-		fmt.Fprint(w, kiro.AnthropicInputDelta(index, input))
-		fmt.Fprint(w, kiro.AnthropicBlockStop(index))
+		emit(kiro.AnthropicInputDelta(index, input))
+		emit(kiro.AnthropicBlockStop(index))
 		index++
 		sawTool = true
 		flush()
@@ -282,8 +371,8 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			if event.Redacted != "" {
 				closeThinking()
 				closeText()
-				fmt.Fprint(w, kiro.AnthropicRedactedStart(index, event.Redacted))
-				fmt.Fprint(w, kiro.AnthropicBlockStop(index))
+				emit(kiro.AnthropicRedactedStart(index, event.Redacted))
+				emit(kiro.AnthropicBlockStop(index))
 				index++
 				flush()
 				continue
@@ -292,23 +381,36 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 				thinkingSignature = event.Signature
 			}
 			if event.Thinking != "" {
+				if entry != nil {
+					entry.MarkFirstToken()
+				}
 				if !thinkingOpen {
-					fmt.Fprint(w, kiro.AnthropicThinkingStart(index, ""))
+					emit(kiro.AnthropicThinkingStart(index, ""))
 					thinkingOpen = true
 				}
-				fmt.Fprint(w, kiro.AnthropicThinkingDelta(index, event.Thinking))
+				emit(kiro.AnthropicThinkingDelta(index, event.Thinking))
+				outBuf.WriteString(event.Thinking)
 				flush()
+			}
+		case "usage":
+			if entry != nil {
+				entry.SetUsage(event.InputTokens, event.OutputTokens, event.CacheReadTokens, event.CacheWriteTokens, event.TotalTokens)
+				entry.SetCredits(event.Credits)
 			}
 		case "delta":
 			if event.Content == "" {
 				continue
 			}
+			if entry != nil {
+				entry.MarkFirstToken()
+			}
 			closeThinking()
 			if !textOpen {
-				fmt.Fprint(w, kiro.AnthropicTextStart(index))
+				emit(kiro.AnthropicTextStart(index))
 				textOpen = true
 			}
-			fmt.Fprint(w, kiro.AnthropicTextDelta(index, event.Content))
+			emit(kiro.AnthropicTextDelta(index, event.Content))
+			outBuf.WriteString(event.Content)
 			flush()
 		case "toolUse":
 			if event.ToolUseID != "" && acc.active && event.ToolUseID != acc.id {
@@ -323,6 +425,7 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			}
 			if event.ToolInput != "" {
 				acc.input.WriteString(event.ToolInput)
+				outBuf.WriteString(event.ToolInput)
 			}
 			if event.ToolStop {
 				flushTool()
@@ -333,18 +436,27 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 	flushTool()
 	closeText()
 
+	if entry != nil {
+		entry.MarkBodyEnd()
+		entry.SetOutputEstimate(outBuf.String())
+	}
 	stop := "end_turn"
 	if sawTool {
 		stop = "tool_use"
 	}
-	fmt.Fprint(w, kiro.AnthropicSSEStop(stop))
+	outputTokens := 0
+	if entry != nil {
+		outputTokens = entry.OutputTokens
+	}
+	emit(kiro.AnthropicSSEStop(stop, outputTokens))
 	flush()
 }
 
 // nonStreamResponse collects all tokens and returns a full Anthropic response.
-func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
+func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string, entry *usage.Entry) {
 	var sb strings.Builder
 	var thinking strings.Builder
+	var outBuf strings.Builder
 	var signature string
 	var redacted []string
 	var tools []map[string]interface{}
@@ -387,7 +499,11 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 		switch event.Type {
 		case "reasoning":
 			if event.Thinking != "" {
+				if entry != nil {
+					entry.MarkFirstToken()
+				}
 				thinking.WriteString(event.Thinking)
+				outBuf.WriteString(event.Thinking)
 			}
 			if event.Signature != "" {
 				signature = event.Signature
@@ -395,8 +511,17 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			if event.Redacted != "" {
 				redacted = append(redacted, event.Redacted)
 			}
+		case "usage":
+			if entry != nil {
+				entry.SetUsage(event.InputTokens, event.OutputTokens, event.CacheReadTokens, event.CacheWriteTokens, event.TotalTokens)
+				entry.SetCredits(event.Credits)
+			}
 		case "delta":
+			if event.Content != "" && entry != nil {
+				entry.MarkFirstToken()
+			}
 			sb.WriteString(event.Content)
+			outBuf.WriteString(event.Content)
 		case "toolUse":
 			if event.ToolUseID != "" && acc.active && event.ToolUseID != acc.id {
 				flushTool()
@@ -410,6 +535,7 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			}
 			if event.ToolInput != "" {
 				acc.input.WriteString(event.ToolInput)
+				outBuf.WriteString(event.ToolInput)
 			}
 			if event.ToolStop {
 				flushTool()
@@ -418,6 +544,10 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 	}
 	flushTool()
 
+	if entry != nil {
+		entry.MarkBodyEnd()
+		entry.SetOutputEstimate(outBuf.String())
+	}
 	content := make([]interface{}, 0, len(redacted)+2+len(tools))
 	for _, data := range redacted {
 		content = append(content, map[string]string{"type": "redacted_thinking", "data": data})
@@ -441,6 +571,18 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 		stopReason = "tool_use"
 	}
 
+	usageMap := map[string]int{"input_tokens": 0, "output_tokens": 0}
+	if entry != nil {
+		usageMap["input_tokens"] = entry.InputTokens
+		usageMap["output_tokens"] = entry.OutputTokens
+		if entry.CacheReadTokens > 0 {
+			usageMap["cache_read_input_tokens"] = entry.CacheReadTokens
+		}
+		if entry.CacheWriteTokens > 0 {
+			usageMap["cache_creation_input_tokens"] = entry.CacheWriteTokens
+		}
+	}
+
 	resp := map[string]interface{}{
 		"id":            "msg_kiro",
 		"type":          "message",
@@ -448,13 +590,10 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 		"model":         model,
 		"stop_reason":   stopReason,
 		"stop_sequence": nil,
-		"usage": map[string]int{
-			"input_tokens":  0,
-			"output_tokens": 0,
-		},
-		"content": content,
+		"usage":         usageMap,
+		"content":       content,
 	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSONLogged(w, http.StatusOK, resp, entry)
 }
 
 // handleCountTokens estimates input tokens (Anthropic /v1/messages/count_tokens).

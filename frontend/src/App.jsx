@@ -8,6 +8,7 @@ import { Chat } from './pages/Chat.jsx';
 import { Accounts } from './pages/Accounts.jsx';
 import { Models } from './pages/Models.jsx';
 import { Events } from './pages/Events.jsx';
+import { Logs } from './pages/Logs.jsx';
 import { ApiKeys } from './pages/ApiKeys.jsx';
 import { Settings } from './pages/Settings.jsx';
 
@@ -75,6 +76,7 @@ export default function App() {
   const pages = {
     dashboard: <Dashboard apiKey={apiKey} onNavigate={setPage} />,
     events: <Events apiKey={apiKey} />,
+    logs: <Logs apiKey={apiKey} />,
     chat: <Chat apiKey={apiKey} />,
     accounts: <Accounts apiKey={apiKey} />,
     models: <Models apiKey={apiKey} />,
