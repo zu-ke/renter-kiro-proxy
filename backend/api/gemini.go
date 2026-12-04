@@ -194,13 +194,16 @@ func geminiResponse(model string, parts []map[string]interface{}, finish string)
 }
 
 func geminiNonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
-	text, tools := collectKiroOutput(body)
+	out := collectKiroOutput(body)
 
-	parts := make([]map[string]interface{}, 0, 1+len(tools))
-	if text != "" {
-		parts = append(parts, map[string]interface{}{"text": text})
+	parts := make([]map[string]interface{}, 0, 2+len(out.Tools))
+	if out.Thinking != "" {
+		parts = append(parts, map[string]interface{}{"text": out.Thinking, "thought": true})
 	}
-	for _, t := range tools {
+	if out.Text != "" {
+		parts = append(parts, map[string]interface{}{"text": out.Text})
+	}
+	for _, t := range out.Tools {
 		parts = append(parts, map[string]interface{}{
 			"functionCall": map[string]interface{}{
 				"name": t.Name,
@@ -246,6 +249,14 @@ func geminiStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 
 	readKiroEvents(body, func(ev *kiro.KiroEvent) {
 		switch ev.Type {
+		case "reasoning":
+			if ev.Thinking == "" {
+				return
+			}
+			if acc.active {
+				flushTool()
+			}
+			send(geminiResponse(model, []map[string]interface{}{{"text": ev.Thinking, "thought": true}}, ""))
 		case "delta":
 			if ev.Content == "" {
 				return

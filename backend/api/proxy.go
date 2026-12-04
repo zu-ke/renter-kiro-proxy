@@ -124,9 +124,20 @@ type kiroToolCall struct {
 	Input string
 }
 
-// collectKiroOutput 收集非流式响应中的文本与工具调用。
-func collectKiroOutput(body io.Reader) (string, []kiroToolCall) {
+// kiroOutput 是一次完整响应收集到的内容。
+type kiroOutput struct {
+	Text      string
+	Thinking  string
+	Signature string
+	Redacted  []string
+	Tools     []kiroToolCall
+}
+
+// collectKiroOutput 收集非流式响应中的思考、文本与工具调用。
+func collectKiroOutput(body io.Reader) kiroOutput {
+	var out kiroOutput
 	var text strings.Builder
+	var thinking strings.Builder
 	var tools []kiroToolCall
 	var current *kiroToolCall
 
@@ -139,6 +150,16 @@ func collectKiroOutput(body io.Reader) (string, []kiroToolCall) {
 
 	readKiroEvents(body, func(ev *kiro.KiroEvent) {
 		switch ev.Type {
+		case "reasoning":
+			if ev.Thinking != "" {
+				thinking.WriteString(ev.Thinking)
+			}
+			if ev.Signature != "" {
+				out.Signature = ev.Signature
+			}
+			if ev.Redacted != "" {
+				out.Redacted = append(out.Redacted, ev.Redacted)
+			}
 		case "delta":
 			text.WriteString(ev.Content)
 		case "toolUse":
@@ -160,7 +181,10 @@ func collectKiroOutput(body io.Reader) (string, []kiroToolCall) {
 		}
 	})
 	flush()
-	return text.String(), tools
+	out.Text = text.String()
+	out.Thinking = thinking.String()
+	out.Tools = tools
+	return out
 }
 
 // toolAcc 累积一条工具调用的流式输入。
@@ -191,18 +215,39 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 
 	index := 0
 	textOpen := false
+	thinkingOpen := false
+	thinkingSignature := ""
 	sawTool := false
 	var acc toolAcc
+
+	closeText := func() {
+		if !textOpen {
+			return
+		}
+		fmt.Fprint(w, kiro.AnthropicBlockStop(index))
+		index++
+		textOpen = false
+	}
+
+	closeThinking := func() {
+		if !thinkingOpen {
+			return
+		}
+		if thinkingSignature != "" {
+			fmt.Fprint(w, kiro.AnthropicSignatureDelta(index, thinkingSignature))
+		}
+		fmt.Fprint(w, kiro.AnthropicBlockStop(index))
+		index++
+		thinkingOpen = false
+		thinkingSignature = ""
+	}
 
 	flushTool := func() {
 		if !acc.active {
 			return
 		}
-		if textOpen {
-			fmt.Fprint(w, kiro.AnthropicBlockStop(index))
-			index++
-			textOpen = false
-		}
+		closeThinking()
+		closeText()
 		id := acc.id
 		if id == "" {
 			id = fmt.Sprintf("toolu_%d", time.Now().UnixNano())
@@ -233,10 +278,32 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			break
 		}
 		switch event.Type {
+		case "reasoning":
+			if event.Redacted != "" {
+				closeThinking()
+				closeText()
+				fmt.Fprint(w, kiro.AnthropicRedactedStart(index, event.Redacted))
+				fmt.Fprint(w, kiro.AnthropicBlockStop(index))
+				index++
+				flush()
+				continue
+			}
+			if event.Signature != "" {
+				thinkingSignature = event.Signature
+			}
+			if event.Thinking != "" {
+				if !thinkingOpen {
+					fmt.Fprint(w, kiro.AnthropicThinkingStart(index, ""))
+					thinkingOpen = true
+				}
+				fmt.Fprint(w, kiro.AnthropicThinkingDelta(index, event.Thinking))
+				flush()
+			}
 		case "delta":
 			if event.Content == "" {
 				continue
 			}
+			closeThinking()
 			if !textOpen {
 				fmt.Fprint(w, kiro.AnthropicTextStart(index))
 				textOpen = true
@@ -262,12 +329,9 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			}
 		}
 	}
+	closeThinking()
 	flushTool()
-
-	if textOpen {
-		fmt.Fprint(w, kiro.AnthropicBlockStop(index))
-		textOpen = false
-	}
+	closeText()
 
 	stop := "end_turn"
 	if sawTool {
@@ -280,6 +344,9 @@ func streamResponse(w http.ResponseWriter, body io.Reader, model string) {
 // nonStreamResponse collects all tokens and returns a full Anthropic response.
 func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 	var sb strings.Builder
+	var thinking strings.Builder
+	var signature string
+	var redacted []string
 	var tools []map[string]interface{}
 	var acc toolAcc
 
@@ -318,6 +385,16 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 			break
 		}
 		switch event.Type {
+		case "reasoning":
+			if event.Thinking != "" {
+				thinking.WriteString(event.Thinking)
+			}
+			if event.Signature != "" {
+				signature = event.Signature
+			}
+			if event.Redacted != "" {
+				redacted = append(redacted, event.Redacted)
+			}
 		case "delta":
 			sb.WriteString(event.Content)
 		case "toolUse":
@@ -341,7 +418,17 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
 	}
 	flushTool()
 
-	content := make([]interface{}, 0, 1+len(tools))
+	content := make([]interface{}, 0, len(redacted)+2+len(tools))
+	for _, data := range redacted {
+		content = append(content, map[string]string{"type": "redacted_thinking", "data": data})
+	}
+	if thinking.Len() > 0 {
+		block := map[string]interface{}{"type": "thinking", "thinking": thinking.String()}
+		if signature != "" {
+			block["signature"] = signature
+		}
+		content = append(content, block)
+	}
 	if sb.Len() > 0 {
 		content = append(content, map[string]string{"type": "text", "text": sb.String()})
 	}

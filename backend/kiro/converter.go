@@ -9,13 +9,19 @@ import (
 
 // AnthropicRequest 是 /v1/messages 的请求体。
 type AnthropicRequest struct {
-	Model      string             `json:"model"`
-	Messages   []AnthropicMessage `json:"messages"`
-	MaxTokens  int                `json:"max_tokens"`
-	Stream     bool               `json:"stream"`
-	System     string             `json:"system"`
-	Tools      []AnthropicTool    `json:"tools,omitempty"`
-	ToolChoice json.RawMessage    `json:"tool_choice,omitempty"`
+	Model        string                 `json:"model"`
+	Messages     []AnthropicMessage     `json:"messages"`
+	MaxTokens    int                    `json:"max_tokens"`
+	Stream       bool                   `json:"stream"`
+	System       string                 `json:"system"`
+	Tools        []AnthropicTool        `json:"tools,omitempty"`
+	ToolChoice   json.RawMessage        `json:"tool_choice,omitempty"`
+	Thinking     json.RawMessage        `json:"thinking,omitempty"`
+	OutputConfig *AnthropicOutputConfig `json:"output_config,omitempty"`
+}
+
+type AnthropicOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
 }
 
 // AnthropicMessage 的 Content 支持字符串或以文本/工具块组成的数组。
@@ -90,8 +96,17 @@ func toolResultText(content any) string {
 // ── Kiro 上游协议（对齐 kiro-cli 2.10.0 / kirocc 抓包结构）──
 
 type KiroPayload struct {
-	ConversationState KiroConversationState `json:"conversationState"`
-	ProfileArn        string                `json:"profileArn,omitempty"`
+	ConversationState            KiroConversationState             `json:"conversationState"`
+	ProfileArn                   string                            `json:"profileArn,omitempty"`
+	AdditionalModelRequestFields *KiroAdditionalModelRequestFields `json:"additionalModelRequestFields,omitempty"`
+}
+
+type KiroAdditionalModelRequestFields struct {
+	OutputConfig *KiroOutputConfig `json:"output_config,omitempty"`
+}
+
+type KiroOutputConfig struct {
+	Effort string `json:"effort,omitempty"`
 }
 
 type KiroConversationState struct {
@@ -205,6 +220,57 @@ func AnthropicModelID(kiroID string) string {
 }
 
 func isDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+// effortCapabilities 是 Kiro 上游各模型的 reasoning effort 档位。
+// 不在表里的模型不发送 effort，避免上游 400。
+var effortCapabilities = map[string][]string{
+	"claude-opus-5":        {"low", "medium", "high", "xhigh", "max"},
+	"claude-opus-4.8":      {"low", "medium", "high", "xhigh", "max"},
+	"claude-opus-4.7":      {"low", "medium", "high", "xhigh", "max"},
+	"claude-fable-5.1":     {"low", "medium", "high", "xhigh", "max"},
+	"claude-opus-5.5":      {"low", "medium", "high", "xhigh", "max"},
+	"claude-sonnet-5.5":    {"low", "medium", "high", "xhigh", "max"},
+	"claude-sonnet-5":      {"low", "medium", "high", "xhigh", "max"},
+	"claude-opus-4.6":      {"low", "medium", "high", "max"},
+	"claude-sonnet-4.6":    {"low", "medium", "high", "max"},
+	"claude-opus-4.6-1m":   {"low", "medium", "high", "max"},
+	"claude-sonnet-4.6-1m": {"low", "medium", "high", "max"},
+}
+
+// resolveEffort 校验并映射 effort；4 档模型上的 xhigh 会降级为 max。
+func resolveEffort(model, requested string) string {
+	if requested == "" {
+		return ""
+	}
+	levels, ok := effortCapabilities[model]
+	if !ok || len(levels) == 0 {
+		return ""
+	}
+	for _, level := range levels {
+		if level == requested {
+			return requested
+		}
+	}
+	switch requested {
+	case "low", "medium", "high", "xhigh", "max":
+		return levels[len(levels)-1]
+	}
+	return ""
+}
+
+// thinkingEnabled 判断请求是否开启了思考（adaptive / enabled）。
+func thinkingEnabled(raw json.RawMessage) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return false
+	}
+	var cfg struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return false
+	}
+	return cfg.Type == "adaptive" || cfg.Type == "enabled"
+}
 
 // syntheticMessageID 为 assistant 历史消息生成稳定的 messageId（UUID 形式）。
 func syntheticMessageID(seed string) string {
@@ -353,6 +419,17 @@ func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
 
 	modelID := KiroModelID(req.Model)
 
+	// reasoning effort：显式 output_config.effort 优先；否则开启 thinking 时用 medium。
+	effort := ""
+	effortExplicit := false
+	if req.OutputConfig != nil && req.OutputConfig.Effort != "" {
+		effortExplicit = true
+		effort = resolveEffort(modelID, req.OutputConfig.Effort)
+	}
+	if !effortExplicit && thinkingEnabled(req.Thinking) {
+		effort = resolveEffort(modelID, "medium")
+	}
+
 	msgs := req.Messages
 	last := msgs[len(msgs)-1]
 	historyMsgs := msgs[:len(msgs)-1]
@@ -457,13 +534,21 @@ func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
 			History:         history,
 		},
 	}
+	if effort != "" {
+		payload.AdditionalModelRequestFields = &KiroAdditionalModelRequestFields{
+			OutputConfig: &KiroOutputConfig{Effort: effort},
+		}
+	}
 	return json.Marshal(payload)
 }
 
 // KiroEvent 是从上游事件流解出的一条事件。
 type KiroEvent struct {
-	Type      string // "delta" | "toolUse" | "done" | 其他
+	Type      string // "delta" | "reasoning" | "toolUse" | "done" | 其他
 	Content   string // 文本增量
+	Thinking  string // reasoningContentEvent → text
+	Signature string // reasoningContentEvent → signature
+	Redacted  string // reasoningContentEvent → redactedContent（base64）
 	ToolUseID string
 	ToolName  string
 	ToolInput string
@@ -483,6 +568,21 @@ func ParseKiroEvent(msg EventMessage) (*KiroEvent, error) {
 			return nil, err
 		}
 		return &KiroEvent{Type: "delta", Content: payload.Content}, nil
+	case "reasoningContentEvent":
+		var payload struct {
+			Text            string `json:"text"`
+			Signature       string `json:"signature"`
+			RedactedContent string `json:"redactedContent"`
+		}
+		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+			return nil, err
+		}
+		return &KiroEvent{
+			Type:      "reasoning",
+			Thinking:  payload.Text,
+			Signature: payload.Signature,
+			Redacted:  payload.RedactedContent,
+		}, nil
 	case "toolUseEvent":
 		var raw struct {
 			ToolUseID string          `json:"toolUseId"`
@@ -530,14 +630,14 @@ func AnthropicSSEStart(model string) string {
 	msg1, _ := json.Marshal(map[string]interface{}{
 		"type": "message_start",
 		"message": map[string]interface{}{
-			"id":           "msg_kiro",
-			"type":         "message",
-			"role":         "assistant",
-			"model":        model,
-			"content":      []interface{}{},
-			"stop_reason":  nil,
+			"id":            "msg_kiro",
+			"type":          "message",
+			"role":          "assistant",
+			"model":         model,
+			"content":       []interface{}{},
+			"stop_reason":   nil,
 			"stop_sequence": nil,
-			"usage":        map[string]int{"input_tokens": 0, "output_tokens": 0},
+			"usage":         map[string]int{"input_tokens": 0, "output_tokens": 0},
 		},
 	})
 	return sse("message_start", string(msg1))
@@ -561,6 +661,50 @@ func AnthropicTextDelta(index int, text string) string {
 		"delta": map[string]string{"type": "text_delta", "text": text},
 	})
 	return sse("content_block_delta", string(data))
+}
+
+// AnthropicThinkingStart 返回思考块开始事件。
+func AnthropicThinkingStart(index int, signature string) string {
+	block := map[string]interface{}{"type": "thinking", "thinking": ""}
+	if signature != "" {
+		block["signature"] = signature
+	}
+	data, _ := json.Marshal(map[string]interface{}{
+		"type":          "content_block_start",
+		"index":         index,
+		"content_block": block,
+	})
+	return sse("content_block_start", string(data))
+}
+
+// AnthropicThinkingDelta 返回思考增量事件。
+func AnthropicThinkingDelta(index int, text string) string {
+	data, _ := json.Marshal(map[string]interface{}{
+		"type":  "content_block_delta",
+		"index": index,
+		"delta": map[string]string{"type": "thinking_delta", "thinking": text},
+	})
+	return sse("content_block_delta", string(data))
+}
+
+// AnthropicSignatureDelta 返回思考签名事件。
+func AnthropicSignatureDelta(index int, signature string) string {
+	data, _ := json.Marshal(map[string]interface{}{
+		"type":  "content_block_delta",
+		"index": index,
+		"delta": map[string]string{"type": "signature_delta", "signature": signature},
+	})
+	return sse("content_block_delta", string(data))
+}
+
+// AnthropicRedactedStart 返回 redacted_thinking 块开始事件。
+func AnthropicRedactedStart(index int, data string) string {
+	block, _ := json.Marshal(map[string]interface{}{
+		"type":          "content_block_start",
+		"index":         index,
+		"content_block": map[string]string{"type": "redacted_thinking", "data": data},
+	})
+	return sse("content_block_start", string(block))
 }
 
 // AnthropicToolStart 返回工具调用块开始事件。

@@ -226,3 +226,73 @@ func TestGeminiRejectsInlineData(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestParseKiroReasoningEvent(t *testing.T) {
+	msg := EventMessage{
+		Headers: map[string]string{":event-type": "reasoningContentEvent"},
+		Payload: []byte(`{"text":"Let me think","signature":"sig_123","redactedContent":"blob"}`),
+	}
+	ev, err := ParseKiroEvent(msg)
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if ev.Type != "reasoning" || ev.Thinking != "Let me think" {
+		t.Fatalf("event = %+v", ev)
+	}
+	if ev.Signature != "sig_123" || ev.Redacted != "blob" {
+		t.Fatalf("signature/redacted = %q/%q", ev.Signature, ev.Redacted)
+	}
+}
+
+func payloadEffort(t *testing.T, p map[string]interface{}) string {
+	t.Helper()
+	amrf, ok := p["additionalModelRequestFields"].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	oc, ok := amrf["output_config"].(map[string]interface{})
+	if !ok {
+		return ""
+	}
+	effort, _ := oc["effort"].(string)
+	return effort
+}
+
+func TestToKiroPayloadEffort(t *testing.T) {
+	cases := []struct {
+		name     string
+		model    string
+		effort   string
+		thinking string
+		want     string
+	}{
+		{"explicit xhigh", "claude-opus-5-5", "xhigh", "", "xhigh"},
+		{"xhigh clamps to max", "claude-sonnet-4-6", "xhigh", "", "max"},
+		{"thinking defaults to medium", "claude-opus-5-5", "", "adaptive", "medium"},
+		{"explicit invalid dropped", "claude-opus-5-5", "bogus", "adaptive", ""},
+		{"unsupported model", "claude-opus-4-5", "high", "", ""},
+		{"auto model", "auto", "high", "", ""},
+		{"none invalid for claude", "claude-opus-5-5", "none", "", ""},
+		{"thinking disabled", "claude-opus-5-5", "", "disabled", ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &AnthropicRequest{
+				Model:    tc.model,
+				Messages: []AnthropicMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+			}
+			if tc.effort != "" {
+				req.OutputConfig = &AnthropicOutputConfig{Effort: tc.effort}
+			}
+			if tc.thinking != "" {
+				b, _ := json.Marshal(map[string]string{"type": tc.thinking})
+				req.Thinking = b
+			}
+			p := decodeKiroPayload(t, req)
+			if got := payloadEffort(t, p); got != tc.want {
+				t.Fatalf("effort = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

@@ -40,6 +40,8 @@ export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
 | system prompt | ✅ |
 | 多轮历史 | ✅ |
 | 工具调用（tools / tool_use / tool_result） | ✅ 含流式与结果回传 |
+| 思考内容（thinking） | ✅ `thinking.type` / `output_config.effort`，流式 `thinking_delta` + `signature_delta` |
+| OpenAI `reasoning_content` / Gemini `thought` | ✅ 思考内容按各自协议输出 |
 | OpenAI `/v1/chat/completions` 兼容 | ✅ 流式/非流式/工具调用 |
 | Gemini `generateContent` 兼容 | ✅ 流式/非流式/工具调用 |
 | 模型目录实时拉取（ListAvailableModels） | ✅ 23+ 模型 |
@@ -110,6 +112,14 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 流式用 `:streamGenerateContent?alt=sse`。模型列表：`GET /v1beta/models`。
 
 说明：上游 Kiro 只有 Claude 系列模型，OpenAI/Gemini 支持是协议适配层；图片输入、embeddings、音频/视频生成暂不支持，会返回明确的 400/501 错误。
+
+## 思考内容（Thinking）
+
+- 请求支持 `thinking: {"type":"adaptive"|"enabled"|"disabled"}` 与 `output_config.effort`（low / medium / high / xhigh / max）
+- effort 按模型档位校验：Opus 5.5、Sonnet 5.5、Opus 5、Opus 4.8/4.7 支持 xhigh；Sonnet 4.6 等 4 档模型会把 xhigh 降为 max；未知模型不发送该字段，避免上游 400
+- 响应按 Anthropic 规范返回 `thinking` 内容块（含 `signature`），流式为 `thinking_delta` + `signature_delta`；上游的 `redacted_thinking` 也会透传
+- OpenAI 兼容层输出 `reasoning_content`；Gemini 兼容层输出 `thought: true` 的 part
+- 工具调用场景是否产生思考由上游模型决定，代理按实际事件透传，不伪造思考内容
 
 ## 密钥体系
 

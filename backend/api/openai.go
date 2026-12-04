@@ -88,10 +88,10 @@ func openAIUsage() map[string]int {
 
 // openAINonStreamResponse collects Kiro output and emits an OpenAI chat.completion.
 func openAINonStreamResponse(w http.ResponseWriter, body io.Reader, model string) {
-	text, tools := collectKiroOutput(body)
+	out := collectKiroOutput(body)
 
-	calls := make([]map[string]interface{}, 0, len(tools))
-	for i, t := range tools {
+	calls := make([]map[string]interface{}, 0, len(out.Tools))
+	for i, t := range out.Tools {
 		args := strings.TrimSpace(t.Input)
 		if args == "" || !json.Valid([]byte(args)) {
 			args = "{}"
@@ -111,10 +111,13 @@ func openAINonStreamResponse(w http.ResponseWriter, body io.Reader, model string
 	}
 
 	message := map[string]interface{}{"role": "assistant"}
-	if text != "" || len(calls) == 0 {
-		message["content"] = text
+	if out.Text != "" || len(calls) == 0 {
+		message["content"] = out.Text
 	} else {
 		message["content"] = nil
+	}
+	if out.Thinking != "" {
+		message["reasoning_content"] = out.Thinking
 	}
 	if len(calls) > 0 {
 		message["tool_calls"] = calls
@@ -213,6 +216,14 @@ func openAIStreamResponse(w http.ResponseWriter, body io.Reader, model string, i
 
 	readKiroEvents(body, func(ev *kiro.KiroEvent) {
 		switch ev.Type {
+		case "reasoning":
+			if ev.Thinking == "" {
+				return
+			}
+			if acc.active {
+				flushTool()
+			}
+			send(chunk(map[string]interface{}{"reasoning_content": ev.Thinking}, nil))
 		case "delta":
 			if ev.Content == "" {
 				return
