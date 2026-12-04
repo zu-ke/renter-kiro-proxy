@@ -1,0 +1,133 @@
+# Kiro Proxy
+
+![Build and Push Docker Image](https://github.com/zu-ke/kiro-proxy/actions/workflows/docker.yml/badge.svg)
+
+多 Kiro 账号聚合代理，兼容 Anthropic Messages API，Go 后端 + React 管理面板，Docker 单容器部署。
+
+## 快速开始
+
+### 方式一：使用预构建镜像（推荐）
+
+```bash
+cp .env.example .env        # 填入 PROXY_API_KEY
+docker compose pull
+docker compose up -d
+```
+
+镜像：`zukedog/kiro-proxy:latest`（linux/amd64）。每次推送到 `main` 由 GitHub Actions 自动构建发布，也提供 `sha-<commit>` 与版本标签。
+
+### 方式二：从源码构建
+
+```bash
+cp .env.example .env        # 填入 PROXY_API_KEY
+docker compose up -d --build
+```
+
+访问 `http://<你的IP>:8181`，用 `PROXY_API_KEY` 登录管理面板。
+
+客户端接入：
+
+```bash
+export ANTHROPIC_BASE_URL=http://<你的IP>:8181
+export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
+```
+
+## 能力
+
+| 能力 | 状态 |
+|------|------|
+| 文本对话（流式 / 非流式） | ✅ |
+| system prompt | ✅ |
+| 多轮历史 | ✅ |
+| 工具调用（tools / tool_use / tool_result） | ✅ 含流式与结果回传 |
+| 模型目录实时拉取（ListAvailableModels） | ✅ |
+| 下游模型白名单 | ✅ 面板开关控制 |
+| `/v1/messages/count_tokens` | ✅ 粗略估算 |
+| Anthropic 官方错误信封 | ✅ `{"type":"error","error":{...}}` |
+| 图片输入 | ❌ 暂不支持 |
+| token 用量统计 | 返回 0（未做统计） |
+
+## API
+
+| 端点 | 说明 |
+|------|------|
+| `POST /v1/messages` | Anthropic Messages（流式/非流式/工具调用） |
+| `POST /v1/messages/count_tokens` | 输入 token 估算 |
+| `GET /v1/models` | 当前对下游开放的模型（白名单过滤后） |
+| `GET /api/stats` | 全局统计（含 totalRetries） |
+| `GET /api/accounts` | 账号列表（脱敏，含额度/失败/重试） |
+| `POST /api/accounts` | 导入账号（对象或数组） |
+| `DELETE /api/accounts/:id` | 删除账号 |
+| `POST /api/accounts/:id/test` | 测试账号 |
+| `GET /api/accounts/:id/refresh` | 刷新令牌 |
+| `POST /api/accounts/:id/enable` / `disable` | 手动启停 |
+| `GET /api/models` | 模型目录 + 白名单状态（含 rate_multiplier/rate_unit/input_types） |
+| `PUT /api/models` | 保存白名单 `{"enabled":[...]}` 或 `{"allow_all":true}` |
+| `POST /api/models/refresh` | 强制重新拉取目录 |
+| `GET /api/settings` | 调度设置（重试次数/冷却分钟/自动禁用阈值） |
+| `PUT /api/settings` | 保存调度设置 |
+| `GET /api/events` | 最近运行事件（诊断用，最多 300 条） |
+| `POST /api/accounts/:id/quota` | 实时刷新账号额度（GetUsageLimits） |
+| `POST /api/accounts/:id/diagnose` | 分步诊断：令牌/代理/目录/额度/对话请求 |
+| `PUT /api/accounts/:id/proxy` | 设置账号代理 `{"proxy_url":"http://…\|socks5://…\|"}` |
+| `GET /health` | 健康检查（免鉴权） |
+
+## 多账号调度
+
+- 加权随机选择（按成功率动态调整权重）
+- 单账号并发上限 20；全局重试次数可在面板调整（默认 3 次尝试）
+- 失败分类：400/404/422 视为请求本身错误，不记账号失败、不换号重试
+- 连续失败 3 次 → 冷却（默认 5 分钟，可配）；连续失败达到阈值（默认 6 次）→ 自动禁用（可设为 0 关闭），需手动启用
+- 每账号可单独配置 HTTP/HTTPS/SOCKS5 代理
+- 令牌过期前 5 分钟自动刷新（AWS SSO OIDC `oidc.{region}.amazonaws.com`）
+- 账号变更（导入/删除/额度/代理）持久化到 `data/accounts.json`，重启自动加载
+- 模型白名单持久化到 `data/models.json`；调度设置持久化到 `data/settings.json`
+
+## 额度与诊断
+
+- Kiro 提供账号级额度（Credit），通过 `GetUsageLimits` 实时刷新；模型目录提供每个模型的消耗倍率（`rateMultiplier`，如 Opus 5.5 为 2×）与上下文/输出上限
+- 面板「账号管理」展示额度进度条与重置日期；「诊断」页展示运行事件（请求失败、重试、冷却、禁用、额度刷新、代理变更、设置修改）
+- 单账号诊断依次检查：令牌刷新 → 网络/代理连通 → 模型目录 → 额度查询 → 对话请求
+
+## 防封号措施
+
+- 每账号独立 HTTP 客户端，模拟 kiro-cli 2.10.0 的 User-Agent 与 SDK 请求头
+- 请求带 50–200ms 随机抖动
+- 上游协议对齐 kiro-cli：`runtime.{region}.kiro.dev`、`x-amz-json-1.0`、`X-Amz-Target: AmazonCodeWhispererStreamingService.GenerateAssistantResponse`
+- 工具 Schema 按 Kiro 要求清洗（移除 additionalProperties、$ref、format 等不支持关键字）
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `PROXY_API_KEY` | — | **必填**，客户端访问密钥 |
+| `PORT` | `8080` | 监听端口 |
+| `ACCOUNTS_FILE` | `/app/data/accounts.json` | 账号持久化文件 |
+| `MODELS_FILE` | `/app/data/models.json` | 模型白名单文件 |
+| `LOG_LEVEL` | `info` | debug/info/warn/error |
+| `STATIC_DIR` | `/app/static` | 前端静态文件目录 |
+
+## 目录结构
+
+```
+kiro-proxy/
+├── backend/
+│   ├── main.go
+│   ├── config/        # 配置
+│   ├── pool/          # 账号池：加权调度、健康度、额度、持久化
+│   ├── kiro/          # Kiro 协议：客户端、认证、转换、事件流、模型目录
+│   ├── api/           # 路由、代理、管理接口、模型白名单
+│   ├── middleware/    # API Key 认证
+│   └── Dockerfile
+├── frontend/          # React 管理面板（Apple HIG 风格）
+├── data/              # 持久化数据（volume）
+├── docker-compose.yml
+└── .env.example
+```
+
+## 构建与发布
+
+- 工作流：`.github/workflows/docker.yml`，推送到 `main` 或打 `v*` 标签时自动构建并推送镜像
+- 镜像：`zukedog/kiro-proxy`，标签 `latest`（main）、`sha-<commit>`、`vX.Y.Z`
+- 仓库 Secrets：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`（仅在 Actions 中使用）
+- 当前构建平台：`linux/amd64`；如需 ARM 服务器，在 workflow 的 `platforms` 中追加 `linux/arm64`

@@ -1,0 +1,609 @@
+package kiro
+
+import (
+	"crypto/sha1"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// AnthropicRequest 是 /v1/messages 的请求体。
+type AnthropicRequest struct {
+	Model      string             `json:"model"`
+	Messages   []AnthropicMessage `json:"messages"`
+	MaxTokens  int                `json:"max_tokens"`
+	Stream     bool               `json:"stream"`
+	System     string             `json:"system"`
+	Tools      []AnthropicTool    `json:"tools,omitempty"`
+	ToolChoice json.RawMessage    `json:"tool_choice,omitempty"`
+}
+
+// AnthropicMessage 的 Content 支持字符串或以文本/工具块组成的数组。
+type AnthropicMessage struct {
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"`
+}
+
+type AnthropicContentBlock struct {
+	Type      string          `json:"type"`
+	Text      string          `json:"text,omitempty"`
+	ID        string          `json:"id,omitempty"`
+	Name      string          `json:"name,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	ToolUseID string          `json:"tool_use_id,omitempty"`
+	Content   any             `json:"content,omitempty"` // tool_result 内容：字符串或块数组
+	IsError   bool            `json:"is_error,omitempty"`
+}
+
+type AnthropicTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+// parseMessage 解析消息内容为文本和各类型块。
+func parseMessage(m AnthropicMessage) (text string, blocks []AnthropicContentBlock) {
+	raw := strings.TrimSpace(string(m.Content))
+	if raw == "" || raw == "null" {
+		return "", nil
+	}
+	if strings.HasPrefix(raw, `"`) {
+		var s string
+		if err := json.Unmarshal(m.Content, &s); err == nil {
+			return s, nil
+		}
+		return "", nil
+	}
+	_ = json.Unmarshal(m.Content, &blocks)
+	var parts []string
+	for _, b := range blocks {
+		if b.Type == "text" && b.Text != "" {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, ""), blocks
+}
+
+// toolResultText 提取 tool_result 内容中的文本。
+func toolResultText(content any) string {
+	switch v := content.(type) {
+	case string:
+		return v
+	case []interface{}:
+		var sb strings.Builder
+		for _, item := range v {
+			if m, ok := item.(map[string]interface{}); ok {
+				if t, ok := m["text"].(string); ok {
+					sb.WriteString(t)
+				}
+			}
+		}
+		return sb.String()
+	default:
+		if content == nil {
+			return ""
+		}
+		return fmt.Sprintf("%v", content)
+	}
+}
+
+// ── Kiro 上游协议（对齐 kiro-cli 2.10.0 / kirocc 抓包结构）──
+
+type KiroPayload struct {
+	ConversationState KiroConversationState `json:"conversationState"`
+	ProfileArn        string                `json:"profileArn,omitempty"`
+}
+
+type KiroConversationState struct {
+	ChatTriggerType string             `json:"chatTriggerType"`
+	AgentTaskType   string             `json:"agentTaskType"`
+	CurrentMessage  KiroCurrentMessage `json:"currentMessage"`
+	History         []KiroHistoryEntry `json:"history,omitempty"`
+}
+
+type KiroCurrentMessage struct {
+	UserInputMessage KiroUserInputMessage `json:"userInputMessage"`
+}
+
+type KiroUserInputMessage struct {
+	Content                 string                       `json:"content"`
+	ModelID                 string                       `json:"modelId,omitempty"`
+	Origin                  string                       `json:"origin"`
+	UserInputMessageContext *KiroUserInputMessageContext `json:"userInputMessageContext,omitempty"`
+}
+
+type KiroUserInputMessageContext struct {
+	Tools       []KiroToolEntry  `json:"tools,omitempty"`
+	ToolResults []KiroToolResult `json:"toolResults,omitempty"`
+}
+
+type KiroToolEntry struct {
+	ToolSpecification *KiroToolSpecification `json:"toolSpecification,omitempty"`
+}
+
+type KiroToolSpecification struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	InputSchema KiroInputSchema `json:"inputSchema"`
+}
+
+type KiroInputSchema struct {
+	JSON json.RawMessage `json:"json"`
+}
+
+type KiroToolResult struct {
+	ToolUseID string                  `json:"toolUseId"`
+	Status    string                  `json:"status"`
+	Content   []KiroToolResultContent `json:"content"`
+}
+
+type KiroToolResultContent struct {
+	Text string                 `json:"text,omitempty"`
+	JSON map[string]interface{} `json:"json,omitempty"`
+}
+
+type KiroHistoryToolUse struct {
+	ToolUseID string          `json:"toolUseId"`
+	Name      string          `json:"name"`
+	Input     json.RawMessage `json:"input"`
+}
+
+type KiroHistoryEntry struct {
+	UserInputMessage         *KiroUserInputMessage         `json:"userInputMessage,omitempty"`
+	AssistantResponseMessage *KiroAssistantResponseMessage `json:"assistantResponseMessage,omitempty"`
+}
+
+type KiroAssistantResponseMessage struct {
+	MessageID string               `json:"messageId,omitempty"`
+	Content   string               `json:"content"`
+	ToolUses  []KiroHistoryToolUse `json:"toolUses,omitempty"`
+}
+
+const (
+	originKiroCLI = "KIRO_CLI"
+
+	// kiro-cli 在 system prompt 后会插入一条固定的 assistant 确认语
+	syntheticAck = "I will fully incorporate this information when generating my responses, and explicitly acknowledge relevant parts of the summary when answering questions."
+
+	defaultModelID = "claude-sonnet-4.6"
+)
+
+// KiroModelID 把 Anthropic 风格的模型名（claude-sonnet-4-6）
+// 映射为 Kiro SKU（claude-sonnet-4.6）。
+func KiroModelID(model string) string {
+	m := model
+	if i := strings.Index(m, "["); i > 0 {
+		m = m[:i]
+	}
+	if m == "" {
+		return defaultModelID
+	}
+	parts := strings.Split(m, "-")
+	if n := len(parts); n >= 3 {
+		last, prev := parts[n-1], parts[n-2]
+		if len(last) == 1 && len(prev) == 1 && isDigit(last[0]) && isDigit(prev[0]) {
+			parts[n-2] = prev + "." + last
+			m = strings.Join(parts[:n-1], "-")
+		}
+	}
+	return m
+}
+
+// AnthropicModelID 把 Kiro SKU（claude-sonnet-4.6）映射回
+// Anthropic 风格（claude-sonnet-4-6）。
+func AnthropicModelID(kiroID string) string {
+	parts := strings.Split(kiroID, "-")
+	if n := len(parts); n >= 3 {
+		if dot := strings.LastIndex(parts[n-1], "."); dot > 0 && dot < len(parts[n-1])-1 {
+			minor := parts[n-1][dot+1:]
+			if len(minor) == 1 {
+				parts = append(parts[:n-1], parts[n-1][:dot], minor)
+			}
+		}
+	}
+	return strings.Join(parts, "-")
+}
+
+func isDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+// syntheticMessageID 为 assistant 历史消息生成稳定的 messageId（UUID 形式）。
+func syntheticMessageID(seed string) string {
+	h := sha1.Sum([]byte("assistant-msg:" + seed))
+	return fmt.Sprintf("%x-%x-%x-%x-%x", h[0:4], h[4:6], h[6:8], h[8:10], h[10:16])
+}
+
+// buildToolResult 按 kiro-cli 的格式构造工具结果：
+// content 是 [{json:{exit_status,stdout,stderr}}]，不是纯文本块。
+func buildToolResult(id string, isError bool, text string) KiroToolResult {
+	status := "success"
+	exitStatus := "0"
+	if isError {
+		status = "error"
+		exitStatus = "1"
+	}
+	if text == "" {
+		text = "(empty result)"
+	}
+	return KiroToolResult{
+		ToolUseID: id,
+		Status:    status,
+		Content: []KiroToolResultContent{{
+			JSON: map[string]interface{}{
+				"exit_status": exitStatus,
+				"stdout":      text,
+				"stderr":      "",
+			},
+		}},
+	}
+}
+
+// unsupportedSchemaKeywords 是 Kiro API 拒绝的 JSON Schema 关键字。
+var unsupportedSchemaKeywords = map[string]struct{}{
+	"additionalProperties":  {},
+	"$schema":               {},
+	"propertyNames":         {},
+	"default":               {},
+	"exclusiveMinimum":      {},
+	"exclusiveMaximum":      {},
+	"$defs":                 {},
+	"$ref":                  {},
+	"patternProperties":     {},
+	"if":                    {},
+	"then":                  {},
+	"else":                  {},
+	"dependentRequired":     {},
+	"dependentSchemas":      {},
+	"prefixItems":           {},
+	"unevaluatedProperties": {},
+	"unevaluatedItems":      {},
+	"contentMediaType":      {},
+	"contentEncoding":       {},
+	"format":                {},
+	"pattern":               {},
+	"minLength":             {},
+	"maxLength":             {},
+	"minimum":               {},
+	"maximum":               {},
+	"minItems":              {},
+	"maxItems":              {},
+	"uniqueItems":           {},
+	"multipleOf":            {},
+	"not":                   {},
+}
+
+// sanitizeSchema 递归移除 Kiro 不支持的 JSON Schema 关键字。
+func sanitizeSchema(schema map[string]interface{}) map[string]interface{} {
+	if schema == nil {
+		return map[string]interface{}{}
+	}
+	result := make(map[string]interface{}, len(schema))
+	for key, value := range schema {
+		if _, drop := unsupportedSchemaKeywords[key]; drop {
+			continue
+		}
+		switch key {
+		case "const":
+			result["enum"] = []interface{}{value}
+		case "required":
+			if arr, ok := value.([]interface{}); ok && len(arr) == 0 {
+				continue
+			}
+			result[key] = value
+		default:
+			switch v := value.(type) {
+			case map[string]interface{}:
+				result[key] = sanitizeSchema(v)
+			case []interface{}:
+				sanitized := make([]interface{}, len(v))
+				for i, item := range v {
+					if m, ok := item.(map[string]interface{}); ok {
+						sanitized[i] = sanitizeSchema(m)
+					} else {
+						sanitized[i] = item
+					}
+				}
+				result[key] = sanitized
+			default:
+				result[key] = value
+			}
+		}
+	}
+	return result
+}
+
+// convertTools 把 Anthropic 工具定义转成 Kiro toolSpecification 列表。
+func convertTools(tools []AnthropicTool) []KiroToolEntry {
+	if len(tools) == 0 {
+		return nil
+	}
+	entries := make([]KiroToolEntry, 0, len(tools))
+	for _, t := range tools {
+		if t.Name == "" {
+			continue
+		}
+		desc := t.Description
+		if desc == "" {
+			desc = "Tool: " + t.Name
+		}
+		schema := t.InputSchema
+		if len(schema) == 0 || string(schema) == "null" {
+			schema = json.RawMessage(`{"type":"object","properties":{}}`)
+		}
+		var schemaMap map[string]interface{}
+		if err := json.Unmarshal(schema, &schemaMap); err != nil || schemaMap == nil {
+			schemaMap = map[string]interface{}{"type": "object", "properties": map[string]interface{}{}}
+		}
+		sanitized, _ := json.Marshal(sanitizeSchema(schemaMap))
+		entries = append(entries, KiroToolEntry{
+			ToolSpecification: &KiroToolSpecification{
+				Name:        t.Name,
+				Description: desc,
+				InputSchema: KiroInputSchema{JSON: sanitized},
+			},
+		})
+	}
+	return entries
+}
+
+// ToKiroPayload 把 Anthropic 请求转换成 Kiro 的 JSON 请求体（不是 event-stream）。
+func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
+	if len(req.Messages) == 0 {
+		return nil, fmt.Errorf("no messages in request")
+	}
+
+	modelID := KiroModelID(req.Model)
+
+	msgs := req.Messages
+	last := msgs[len(msgs)-1]
+	historyMsgs := msgs[:len(msgs)-1]
+
+	// 如果最后一条是 assistant，全部放入历史，并补一个合成的 Continue
+	if last.Role == "assistant" {
+		historyMsgs = msgs
+		last = AnthropicMessage{Role: "user", Content: json.RawMessage(`"Continue"`)}
+	}
+
+	var history []KiroHistoryEntry
+	for _, m := range historyMsgs {
+		text, blocks := parseMessage(m)
+		switch m.Role {
+		case "user":
+			var results []KiroToolResult
+			for _, b := range blocks {
+				if b.Type == "tool_result" {
+					results = append(results, buildToolResult(b.ToolUseID, b.IsError, toolResultText(b.Content)))
+				}
+			}
+			entry := KiroHistoryEntry{
+				UserInputMessage: &KiroUserInputMessage{
+					Content: text,
+					Origin:  originKiroCLI,
+				},
+			}
+			if len(results) > 0 {
+				entry.UserInputMessage.UserInputMessageContext = &KiroUserInputMessageContext{ToolResults: results}
+			}
+			history = append(history, entry)
+		case "assistant":
+			var toolUses []KiroHistoryToolUse
+			seedParts := []string{text}
+			for _, b := range blocks {
+				if b.Type == "tool_use" {
+					input := b.Input
+					if len(input) == 0 || string(input) == "null" {
+						input = json.RawMessage(`{}`)
+					}
+					toolUses = append(toolUses, KiroHistoryToolUse{
+						ToolUseID: b.ID,
+						Name:      b.Name,
+						Input:     input,
+					})
+					seedParts = append(seedParts, b.ID)
+				}
+			}
+			history = append(history, KiroHistoryEntry{
+				AssistantResponseMessage: &KiroAssistantResponseMessage{
+					MessageID: syntheticMessageID(strings.Join(seedParts, ":")),
+					Content:   text,
+					ToolUses:  toolUses,
+				},
+			})
+		}
+	}
+
+	// system prompt 作为历史里的 user + 合成 assistant 确认语（与 kiro-cli 一致）
+	if req.System != "" {
+		sysPair := []KiroHistoryEntry{
+			{UserInputMessage: &KiroUserInputMessage{Content: req.System, Origin: originKiroCLI}},
+			{AssistantResponseMessage: &KiroAssistantResponseMessage{
+				MessageID: syntheticMessageID(syntheticAck),
+				Content:   syntheticAck,
+			}},
+		}
+		history = append(sysPair, history...)
+	}
+
+	// 当前消息：文本 + 工具结果 + 工具定义
+	lastText, lastBlocks := parseMessage(last)
+	var currentResults []KiroToolResult
+	for _, b := range lastBlocks {
+		if b.Type == "tool_result" {
+			currentResults = append(currentResults, buildToolResult(b.ToolUseID, b.IsError, toolResultText(b.Content)))
+		}
+	}
+	current := KiroUserInputMessage{
+		Content: lastText,
+		ModelID: modelID,
+		Origin:  originKiroCLI,
+	}
+	tools := convertTools(req.Tools)
+	if len(tools) > 0 || len(currentResults) > 0 {
+		ctx := &KiroUserInputMessageContext{}
+		if len(tools) > 0 {
+			ctx.Tools = tools
+		}
+		if len(currentResults) > 0 {
+			ctx.ToolResults = currentResults
+		}
+		current.UserInputMessageContext = ctx
+	}
+
+	payload := &KiroPayload{
+		ProfileArn: profileArn,
+		ConversationState: KiroConversationState{
+			ChatTriggerType: "MANUAL",
+			AgentTaskType:   "vibe",
+			CurrentMessage:  KiroCurrentMessage{UserInputMessage: current},
+			History:         history,
+		},
+	}
+	return json.Marshal(payload)
+}
+
+// KiroEvent 是从上游事件流解出的一条事件。
+type KiroEvent struct {
+	Type      string // "delta" | "toolUse" | "done" | 其他
+	Content   string // 文本增量
+	ToolUseID string
+	ToolName  string
+	ToolInput string
+	ToolStop  bool
+	Done      bool
+}
+
+// ParseKiroEvent decodes one event stream message into a KiroEvent.
+func ParseKiroEvent(msg EventMessage) (*KiroEvent, error) {
+	eventType := msg.Headers[":event-type"]
+	switch eventType {
+	case "assistantResponseEvent":
+		var payload struct {
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(msg.Payload, &payload); err != nil {
+			return nil, err
+		}
+		return &KiroEvent{Type: "delta", Content: payload.Content}, nil
+	case "toolUseEvent":
+		var raw struct {
+			ToolUseID string          `json:"toolUseId"`
+			Name      string          `json:"name"`
+			Input     json.RawMessage `json:"input"`
+			Stop      bool            `json:"stop"`
+		}
+		if err := json.Unmarshal(msg.Payload, &raw); err != nil {
+			return nil, err
+		}
+		ev := &KiroEvent{
+			Type:      "toolUse",
+			ToolUseID: raw.ToolUseID,
+			ToolName:  raw.Name,
+			ToolStop:  raw.Stop,
+		}
+		if len(raw.Input) > 0 {
+			s := string(raw.Input)
+			if strings.HasPrefix(s, `"`) {
+				var decoded string
+				if json.Unmarshal(raw.Input, &decoded) == nil {
+					s = decoded
+				}
+			}
+			ev.ToolInput = s
+		}
+		return ev, nil
+	case "messageMetadataEvent", "contextUsageEvent":
+		return &KiroEvent{Type: eventType}, nil
+	case "endEvent", "":
+		return &KiroEvent{Type: "done", Done: true}, nil
+	default:
+		return &KiroEvent{Type: eventType}, nil
+	}
+}
+
+// ── Anthropic SSE 输出 ──
+
+func sse(event, data string) string {
+	return "event: " + event + "\ndata: " + data + "\n\n"
+}
+
+// AnthropicSSEStart 返回流开始事件（含 usage 字段，与官方一致）。
+func AnthropicSSEStart(model string) string {
+	msg1, _ := json.Marshal(map[string]interface{}{
+		"type": "message_start",
+		"message": map[string]interface{}{
+			"id":           "msg_kiro",
+			"type":         "message",
+			"role":         "assistant",
+			"model":        model,
+			"content":      []interface{}{},
+			"stop_reason":  nil,
+			"stop_sequence": nil,
+			"usage":        map[string]int{"input_tokens": 0, "output_tokens": 0},
+		},
+	})
+	return sse("message_start", string(msg1))
+}
+
+// AnthropicTextStart 返回文本内容块开始事件。
+func AnthropicTextStart(index int) string {
+	data, _ := json.Marshal(map[string]interface{}{
+		"type":          "content_block_start",
+		"index":         index,
+		"content_block": map[string]string{"type": "text", "text": ""},
+	})
+	return sse("content_block_start", string(data))
+}
+
+// AnthropicTextDelta 返回文本增量事件。
+func AnthropicTextDelta(index int, text string) string {
+	data, _ := json.Marshal(map[string]interface{}{
+		"type":  "content_block_delta",
+		"index": index,
+		"delta": map[string]string{"type": "text_delta", "text": text},
+	})
+	return sse("content_block_delta", string(data))
+}
+
+// AnthropicToolStart 返回工具调用块开始事件。
+func AnthropicToolStart(index int, toolUseID, name string) string {
+	data, _ := json.Marshal(map[string]interface{}{
+		"type":  "content_block_start",
+		"index": index,
+		"content_block": map[string]interface{}{
+			"type":  "tool_use",
+			"id":    toolUseID,
+			"name":  name,
+			"input": map[string]interface{}{},
+		},
+	})
+	return sse("content_block_start", string(data))
+}
+
+// AnthropicInputDelta 返回工具入参 JSON 增量。
+func AnthropicInputDelta(index int, partialJSON string) string {
+	data, _ := json.Marshal(map[string]interface{}{
+		"type":  "content_block_delta",
+		"index": index,
+		"delta": map[string]string{"type": "input_json_delta", "partial_json": partialJSON},
+	})
+	return sse("content_block_delta", string(data))
+}
+
+// AnthropicBlockStop 返回内容块结束事件。
+func AnthropicBlockStop(index int) string {
+	data, _ := json.Marshal(map[string]interface{}{"type": "content_block_stop", "index": index})
+	return sse("content_block_stop", string(data))
+}
+
+// AnthropicSSEStop 返回流结束事件。
+func AnthropicSSEStop(stopReason string) string {
+	if stopReason == "" {
+		stopReason = "end_turn"
+	}
+	msg2, _ := json.Marshal(map[string]interface{}{
+		"type":  "message_delta",
+		"delta": map[string]string{"stop_reason": stopReason, "stop_sequence": ""},
+		"usage": map[string]int{"output_tokens": 0},
+	})
+	msg3, _ := json.Marshal(map[string]interface{}{"type": "message_stop"})
+	return sse("message_delta", string(msg2)) + sse("message_stop", string(msg3)) + "data: [DONE]\n\n"
+}
