@@ -14,9 +14,10 @@ import (
 )
 
 const (
-	DefaultTTL       = 5 * time.Minute
-	DefaultMinTokens = 1024
-	maxEntries       = 2048
+	DefaultTTL         = 5 * time.Minute
+	DefaultMinTokens   = 1024
+	maxEntries         = 2048
+	imageTokenEstimate = 1200
 )
 
 type block struct {
@@ -207,6 +208,18 @@ func messageBlocks(m kiro.AnthropicMessage) []block {
 		case "tool_result":
 			content, _ := json.Marshal(p.Content)
 			canonical = "tool_result:" + p.ToolUseID + ":" + string(content)
+		case "image":
+			// 图片按固定 token 估算，不能用 base64 字符数当 token。
+			key := "image:"
+			if p.Source != nil {
+				if p.Source.Data != "" {
+					key += p.Source.Data
+				} else {
+					key += p.Source.URL
+				}
+			}
+			out = append(out, makeBlockWithTokens(key, imageTokenEstimate))
+			continue
 		default:
 			content, _ := json.Marshal(p)
 			canonical = p.Type + ":" + string(content)
@@ -217,8 +230,12 @@ func messageBlocks(m kiro.AnthropicMessage) []block {
 }
 
 func makeBlock(s string) block {
+	return makeBlockWithTokens(s, usage.EstimateTokens(s))
+}
+
+func makeBlockWithTokens(s string, tokens int) block {
 	sum := sha256.Sum256([]byte(s))
-	return block{hash: hex.EncodeToString(sum[:]), tokens: usage.EstimateTokens(s)}
+	return block{hash: hex.EncodeToString(sum[:]), tokens: tokens}
 }
 
 func sumTokens(blocks []block) int {

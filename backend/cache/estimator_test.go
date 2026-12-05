@@ -178,3 +178,24 @@ func TestEstimateReadsAcrossContentEncodings(t *testing.T) {
 		t.Fatal("same text in a different content encoding should hit the same prefix")
 	}
 }
+
+func TestEstimateImageUsesBoundedTokens(t *testing.T) {
+	data := strings.Repeat("A", 200000)
+	content, _ := json.Marshal([]map[string]interface{}{{
+		"type": "image",
+		"source": map[string]string{
+			"type":       "base64",
+			"media_type": "image/png",
+			"data":       data,
+		},
+	}})
+	req := testRequest("", kiro.AnthropicMessage{Role: "user", Content: content})
+	_, all := buildBlocks(req)
+	total := sumTokens(all)
+	if total > 2000 {
+		t.Fatalf("image block counted as %d tokens, want bounded estimate", total)
+	}
+	if total < 1000 {
+		t.Fatalf("image block counted as %d tokens, want around 1200", total)
+	}
+}
