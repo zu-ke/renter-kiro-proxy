@@ -40,15 +40,24 @@ type AnthropicMessage struct {
 }
 
 type AnthropicContentBlock struct {
-	Type         string          `json:"type"`
-	Text         string          `json:"text,omitempty"`
-	ID           string          `json:"id,omitempty"`
-	Name         string          `json:"name,omitempty"`
-	Input        json.RawMessage `json:"input,omitempty"`
-	ToolUseID    string          `json:"tool_use_id,omitempty"`
-	Content      any             `json:"content,omitempty"` // tool_result 内容：字符串或块数组
-	IsError      bool            `json:"is_error,omitempty"`
-	CacheControl json.RawMessage `json:"cache_control,omitempty"`
+	Type         string                `json:"type"`
+	Text         string                `json:"text,omitempty"`
+	ID           string                `json:"id,omitempty"`
+	Name         string                `json:"name,omitempty"`
+	Input        json.RawMessage       `json:"input,omitempty"`
+	ToolUseID    string                `json:"tool_use_id,omitempty"`
+	Content      any                   `json:"content,omitempty"` // tool_result 内容：字符串或块数组
+	IsError      bool                  `json:"is_error,omitempty"`
+	CacheControl json.RawMessage       `json:"cache_control,omitempty"`
+	Source       *AnthropicImageSource `json:"source,omitempty"`
+}
+
+// AnthropicImageSource 是 Anthropic image 块的 source 字段。
+type AnthropicImageSource struct {
+	Type      string `json:"type"` // base64 | url
+	MediaType string `json:"media_type,omitempty"`
+	Data      string `json:"data,omitempty"`
+	URL       string `json:"url,omitempty"`
 }
 
 type AnthropicTool struct {
@@ -135,8 +144,19 @@ type KiroUserInputMessage struct {
 	Content                 string                       `json:"content"`
 	ModelID                 string                       `json:"modelId,omitempty"`
 	Origin                  string                       `json:"origin"`
+	Images                  []KiroImage                  `json:"images,omitempty"`
 	UserInputMessageContext *KiroUserInputMessageContext `json:"userInputMessageContext,omitempty"`
 	CachePoint              *KiroCachePoint              `json:"cachePoint,omitempty"`
+}
+
+// KiroImage 是 Kiro 线协议里的图片附件。
+type KiroImage struct {
+	Format string          `json:"format"`
+	Source KiroImageSource `json:"source"`
+}
+
+type KiroImageSource struct {
+	Bytes string `json:"bytes"`
 }
 
 type KiroCachePoint struct {
@@ -479,10 +499,15 @@ func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
 					results = append(results, buildToolResult(b.ToolUseID, b.IsError, toolResultText(b.Content)))
 				}
 			}
+			images, err := kiroImages(blocks)
+			if err != nil {
+				return nil, err
+			}
 			entry := KiroHistoryEntry{
 				UserInputMessage: &KiroUserInputMessage{
-					Content: text,
+					Content: userMessageText(text, images),
 					Origin:  originKiroCLI,
+					Images:  images,
 				},
 			}
 			if len(results) > 0 {
@@ -557,6 +582,10 @@ func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
 
 	// 当前消息：文本 + 工具结果 + 工具定义
 	lastText, lastBlocks := parseMessage(last)
+	lastImages, err := kiroImages(lastBlocks)
+	if err != nil {
+		return nil, err
+	}
 	var currentResults []KiroToolResult
 	for _, b := range lastBlocks {
 		if b.Type == "tool_result" {
@@ -564,9 +593,10 @@ func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
 		}
 	}
 	current := KiroUserInputMessage{
-		Content: lastText,
+		Content: userMessageText(lastText, lastImages),
 		ModelID: modelID,
 		Origin:  originKiroCLI,
+		Images:  lastImages,
 	}
 	tools := convertTools(req.Tools)
 	if len(tools) > 0 || len(currentResults) > 0 {
@@ -595,6 +625,62 @@ func ToKiroPayload(req *AnthropicRequest, profileArn string) ([]byte, error) {
 		}
 	}
 	return json.Marshal(payload)
+}
+
+// userMessageText 保证 image-only 消息有非空文本，避免上游拒绝空 content。
+func userMessageText(text string, images []KiroImage) string {
+	if strings.TrimSpace(text) == "" && len(images) > 0 {
+		return "Please analyze the attached image."
+	}
+	return text
+}
+
+// kiroImages 把 Anthropic image 块转换成 Kiro 的 images 数组。
+// Kiro 只接受 base64 字节，不抓取远程 URL。
+func kiroImages(blocks []AnthropicContentBlock) ([]KiroImage, error) {
+	var images []KiroImage
+	for _, b := range blocks {
+		if b.Type != "image" || b.Source == nil {
+			continue
+		}
+		switch b.Source.Type {
+		case "base64":
+			if b.Source.Data == "" {
+				continue
+			}
+			format, err := kiroImageFormat(b.Source.MediaType)
+			if err != nil {
+				return nil, err
+			}
+			images = append(images, KiroImage{
+				Format: format,
+				Source: KiroImageSource{Bytes: b.Source.Data},
+			})
+		case "url":
+			return nil, fmt.Errorf("image URL input is not supported; send base64 image data")
+		default:
+			return nil, fmt.Errorf("unsupported image source type %q", b.Source.Type)
+		}
+	}
+	if len(images) > 10 {
+		return nil, fmt.Errorf("too many images: %d (max 10)", len(images))
+	}
+	return images, nil
+}
+
+func kiroImageFormat(mediaType string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "image/png":
+		return "png", nil
+	case "image/jpeg", "image/jpg":
+		return "jpeg", nil
+	case "image/gif":
+		return "gif", nil
+	case "image/webp":
+		return "webp", nil
+	default:
+		return "", fmt.Errorf("unsupported image media type %q", mediaType)
+	}
 }
 
 // KiroEvent 是从上游事件流解出的一条事件。

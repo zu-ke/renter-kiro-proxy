@@ -52,7 +52,7 @@ export ANTHROPIC_AUTH_TOKEN=<PROXY_API_KEY>
 | 使用日志 | ✅ 每次调用的账号、token、耗时、请求/响应体、重试明细，支持搜索筛选 |
 | `/v1/messages/count_tokens` | ✅ 粗略估算 |
 | Anthropic 官方错误信封 | ✅ `{"type":"error","error":{...}}` |
-| 图片输入 | ❌ 暂不支持（三种协议均返回明确错误） |
+| 图片输入 | ✅ Anthropic 协议支持 base64 PNG/JPEG/GIF/WebP（最多 10 张）；OpenAI/Gemini 暂不支持 |
 | token 用量统计 | 返回 0（未做统计） |
 
 ## API
@@ -118,7 +118,7 @@ curl http://<你的IP>:8181/v1beta/models/claude-sonnet-4-6:generateContent \
 
 流式用 `:streamGenerateContent?alt=sse`。模型列表：`GET /v1beta/models`。
 
-说明：上游 Kiro 只有 Claude 系列模型，OpenAI/Gemini 支持是协议适配层；图片输入、embeddings、音频/视频生成暂不支持，会返回明确的 400/501 错误。
+说明：上游 Kiro 只有 Claude 系列模型，OpenAI/Gemini 支持是协议适配层；Anthropic `/v1/messages` 支持 base64 图片输入（PNG/JPEG/GIF/WebP，单请求最多 10 张，字段映射为 `userInputMessage.images[]`），OpenAI/Gemini 的图片输入暂不支持，会返回明确的 400；embeddings、音频/视频生成暂不支持。
 
 ## 思考内容（Thinking）
 
