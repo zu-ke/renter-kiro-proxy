@@ -610,7 +610,7 @@ func nonStreamResponse(w http.ResponseWriter, body io.Reader, model string, entr
 	usageMap := anthropicUsage(entry, true)
 
 	resp := map[string]interface{}{
-		"id":            "msg_kiro",
+		"id":            kiro.NewAnthropicMessageID(),
 		"type":          "message",
 		"role":          "assistant",
 		"model":         model,

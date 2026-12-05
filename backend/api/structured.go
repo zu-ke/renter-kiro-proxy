@@ -119,7 +119,7 @@ func structuredAnthropicNonStream(w http.ResponseWriter, out kiroOutput, model s
 	stop, _ := structuredStopReason(out)
 	usageMap := anthropicUsage(entry, true)
 	writeJSONLogged(w, http.StatusOK, map[string]interface{}{
-		"id":            "msg_kiro",
+		"id":            kiro.NewAnthropicMessageID(),
 		"type":          "message",
 		"role":          "assistant",
 		"model":         model,

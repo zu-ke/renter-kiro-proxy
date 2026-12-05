@@ -1,10 +1,13 @@
 package kiro
 
 import (
+	"crypto/rand"
 	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // AnthropicRequest 是 /v1/messages 的请求体。
@@ -827,6 +830,15 @@ func sse(event, data string) string {
 	return "event: " + event + "\ndata: " + data + "\n\n"
 }
 
+// NewAnthropicMessageID 生成 Anthropic 风格的唯一消息 ID。
+func NewAnthropicMessageID() string {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return "msg_" + hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("msg_%d", time.Now().UnixNano())
+}
+
 // AnthropicSSEStart 返回流开始事件（含 usage 字段，与官方一致）。
 func AnthropicSSEStart(model string) string {
 	return AnthropicSSEStartWithUsage(model, nil)
@@ -846,7 +858,7 @@ func AnthropicSSEStartWithUsage(model string, usage map[string]int) string {
 	msg1, _ := json.Marshal(map[string]interface{}{
 		"type": "message_start",
 		"message": map[string]interface{}{
-			"id":            "msg_kiro",
+			"id":            NewAnthropicMessageID(),
 			"type":          "message",
 			"role":          "assistant",
 			"model":         model,
@@ -970,9 +982,9 @@ func AnthropicSSEStopWithUsage(stopReason string, outputTokens int, usage map[st
 	usage["output_tokens"] = outputTokens
 	msg2, _ := json.Marshal(map[string]interface{}{
 		"type":  "message_delta",
-		"delta": map[string]string{"stop_reason": stopReason, "stop_sequence": ""},
+		"delta": map[string]interface{}{"stop_reason": stopReason, "stop_sequence": nil},
 		"usage": usage,
 	})
 	msg3, _ := json.Marshal(map[string]interface{}{"type": "message_stop"})
-	return sse("message_delta", string(msg2)) + sse("message_stop", string(msg3)) + "data: [DONE]\n\n"
+	return sse("message_delta", string(msg2)) + sse("message_stop", string(msg3))
 }
